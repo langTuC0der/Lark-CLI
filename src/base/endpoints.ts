@@ -39,6 +39,7 @@ export interface BitableChangesetOperation {
   tableId?: string;
   fieldId?: string;
   viewId?: string;
+  recordId?: string;
   data?: Record<string, unknown>;
 }
 
@@ -51,6 +52,9 @@ export interface BitableChangesetPayload {
 export const BaseEndpoints = {
   clientVars(baseToken: string): string {
     return `/space/api/v1/bitable/${encodeURIComponent(baseToken)}/clientvars`;
+  },
+  records(baseToken: string): string {
+    return `/space/api/v1/bitable/${encodeURIComponent(baseToken)}/records`;
   },
   views(baseToken: string): string {
     void baseToken;
@@ -306,6 +310,23 @@ export function buildSetViewVisibleFieldsChangeset(params: {
   };
 }
 
+/** Builds query parameters for `GET .../records`. */
+export function buildRecordsQuery(params: {
+  tableId: string;
+  viewId?: string;
+  offset?: number;
+  limit?: number;
+  pageToken?: string;
+}): Record<string, string | number | boolean> {
+  return {
+    tableId: params.tableId,
+    ...(params.viewId ? { viewId: params.viewId } : {}),
+    offset: params.offset ?? 0,
+    limit: params.limit ?? 100,
+    ...(params.pageToken ? { pageToken: params.pageToken } : {}),
+  };
+}
+
 /** Builds changeset payload for deleting a view from a Bitable table. */
 export function buildDeleteViewChangeset(params: {
   tableId: string;
@@ -321,5 +342,54 @@ export function buildDeleteViewChangeset(params: {
         viewId: params.viewId,
       },
     ],
+  };
+}
+
+/** Builds changeset payload for creating one or more records in a Bitable table. */
+export function buildCreateRecordsChangeset(params: {
+  tableId: string;
+  records: Array<{ fields: Record<string, unknown> }>;
+  tableRev?: number;
+}): BitableChangesetPayload {
+  return {
+    ...(params.tableRev !== undefined ? { rev: params.tableRev } : {}),
+    operations: params.records.map((rec) => ({
+      action: 'addRecord',
+      tableId: params.tableId,
+      data: { fields: rec.fields },
+    })),
+  };
+}
+
+/** Builds changeset payload for updating one or more records in a Bitable table. */
+export function buildUpdateRecordsChangeset(params: {
+  tableId: string;
+  records: Array<{ recordId: string; fields: Record<string, unknown> }>;
+  tableRev?: number;
+}): BitableChangesetPayload {
+  return {
+    ...(params.tableRev !== undefined ? { rev: params.tableRev } : {}),
+    operations: params.records.map((rec) => ({
+      action: 'updateRecord',
+      tableId: params.tableId,
+      recordId: rec.recordId,
+      data: { fields: rec.fields },
+    })),
+  };
+}
+
+/** Builds changeset payload for deleting one or more records from a Bitable table. */
+export function buildDeleteRecordsChangeset(params: {
+  tableId: string;
+  recordIds: string[];
+  tableRev?: number;
+}): BitableChangesetPayload {
+  return {
+    ...(params.tableRev !== undefined ? { rev: params.tableRev } : {}),
+    operations: params.recordIds.map((recordId) => ({
+      action: 'deleteRecord',
+      tableId: params.tableId,
+      recordId,
+    })),
   };
 }

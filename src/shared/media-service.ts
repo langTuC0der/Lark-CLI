@@ -230,7 +230,7 @@ export class MediaService {
   async downloadMedia(
     mediaToken: string,
     outPath: string,
-    extra?: Record<string, string>,
+    extra?: Record<string, unknown>,
   ): Promise<MediaDownloadResult> {
     if (!mediaToken.trim()) {
       throw new UsageError('Media token is required for download.');

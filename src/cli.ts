@@ -1,6 +1,7 @@
 import { Command, CommanderError } from 'commander';
 import { BaseAdapter } from './base/adapter.js';
 import { BaseRecordService } from './base/records.js';
+import { PlaywrightBitableRuntimeBridge } from './base/runtime-bridge.js';
 import { BaseSchemaCache } from './base/schema-cache.js';
 import { registerAuthCommands } from './commands/auth.js';
 import { registerBaseMetaCommands } from './commands/base-meta.js';
@@ -44,7 +45,13 @@ function resolveAppDeps(deps?: Partial<AppDeps>): AppDeps {
   const uiFallback = deps?.uiFallback ?? new UiFallbackRunner(daemonManager, configStore);
   const baseAdapter = deps?.baseAdapter ?? new BaseAdapter(apiClient, schemaCache);
   const baseRecordService =
-    deps?.baseRecordService ?? new BaseRecordService(apiClient, schemaCache, mediaService);
+    deps?.baseRecordService ??
+    new BaseRecordService(
+      apiClient,
+      schemaCache,
+      mediaService,
+      new PlaywrightBitableRuntimeBridge(uiFallback),
+    );
   const docsAdapter = deps?.docsAdapter ?? new DocsAdapter(apiClient, mediaService, uiFallback);
 
   return {

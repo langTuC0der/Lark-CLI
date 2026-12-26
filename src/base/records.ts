@@ -13,6 +13,7 @@ import {
 } from './endpoints.js';
 import { translateFilterSort } from './filter-translator.js';
 import { BaseSchemaCache, decodeBitableBlob } from './schema-cache.js';
+import type { BitableRuntimeBridge } from './runtime-bridge.js';
 
 export const BITABLE_BATCH_CHUNK_SIZE = 100;
 const DEFAULT_RECORD_PAGE_SIZE = 100;
@@ -170,22 +171,36 @@ function assertBitableOk(
   }
 }
 
+const RECORD_META_KEYS = new Set([
+  'id',
+  'recordId',
+  'record_id',
+  'version',
+  'rev',
+  'createdTime',
+  'modifiedTime',
+  'createdUser',
+  'modifiedUser',
+]);
+
 function extractRawFields(entry: Record<string, unknown>): Record<string, unknown> {
-  if (isPlainObject(entry.fields)) {
-    return entry.fields;
-  }
-  if (isPlainObject(entry.data)) {
-    const out: Record<string, unknown> = {};
-    for (const [fid, cell] of Object.entries(entry.data)) {
-      if (isPlainObject(cell) && 'value' in cell) {
-        out[fid] = cell.value;
-      } else {
-        out[fid] = cell;
-      }
+  const source = isPlainObject(entry.fields)
+    ? entry.fields
+    : isPlainObject(entry.data)
+      ? entry.data
+      : entry;
+  const out: Record<string, unknown> = {};
+  for (const [fid, cell] of Object.entries(source)) {
+    if (source === entry && RECORD_META_KEYS.has(fid)) {
+      continue;
     }
-    return out;
+    if (isPlainObject(cell) && 'value' in cell) {
+      out[fid] = cell.value;
+    } else {
+      out[fid] = cell;
+    }
   }
-  return {};
+  return out;
 }
 
 function normalizeCreateFieldsInput(raw: unknown): Record<string, unknown> {
@@ -539,6 +554,7 @@ export class BaseRecordService {
     private readonly api: InternalApiClient,
     private readonly schemaCache: BaseSchemaCache,
     private readonly mediaService: MediaService,
+    private readonly runtimeBridge?: BitableRuntimeBridge,
   ) {}
 
   private async fetchRecordsPage(opts: {
@@ -817,6 +833,24 @@ export class BaseRecordService {
     const fields = normalizeCreateFieldsInput(rawFields);
     const internalFields = await this.schemaCache.toInternalFields(cleanBase, cleanTable, fields);
 
+    if (this.runtimeBridge) {
+      const fieldDefs = await this.schemaCache.getFields(cleanBase, cleanTable);
+      const created = await this.runtimeBridge.createRecords({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        records: [internalFields],
+        fields: fieldDefs,
+      });
+      const recordId = created[0]?.recordId;
+      return {
+        action: 'create_record',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        ...(recordId !== undefined ? { recordId } : {}),
+        fields,
+      };
+    }
+
     const data = await this.submitSingleChangeset(
       cleanBase,
       buildCreateRecordsChangeset({
@@ -852,6 +886,23 @@ export class BaseRecordService {
       throw new UsageError('Record update fields object cannot be empty.');
     }
     const internalFields = await this.schemaCache.toInternalFields(cleanBase, cleanTable, fields);
+
+    if (this.runtimeBridge) {
+      const fieldDefs = await this.schemaCache.getFields(cleanBase, cleanTable);
+      await this.runtimeBridge.updateRecords({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        records: [{ recordId: cleanRecord, fields: internalFields }],
+        fields: fieldDefs,
+      });
+      return {
+        action: 'update_record',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        recordId: cleanRecord,
+        fields,
+      };
+    }
 
     const data = await this.submitSingleChangeset(
       cleanBase,
@@ -890,6 +941,21 @@ export class BaseRecordService {
         count: 1,
         chunks: 1,
         preview: [{ recordId: cleanRecord }],
+      };
+    }
+
+    if (this.runtimeBridge) {
+      await this.runtimeBridge.deleteRecords({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        recordIds: [cleanRecord],
+      });
+      return {
+        action: 'delete_record',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        recordId: cleanRecord,
+        deleted: true,
       };
     }
 

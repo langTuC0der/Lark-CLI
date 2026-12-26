@@ -254,7 +254,8 @@ function redactInlineStringSecrets(text: string): string {
   return out;
 }
 
-function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
+/** Deep-redacts sensitive header/query/body secrets in strings, arrays, and plain objects. */
+export function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) {
     return value;
   }

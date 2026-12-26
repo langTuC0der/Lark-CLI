@@ -1,0 +1,204 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createProgram, runCli } from '../src/cli.js';
+import type { AppDeps } from '../src/commands/types.js';
+import { ConfigStore } from '../src/core/config.js';
+import {
+  AuthExpiredError,
+  ExitCode,
+  NotFoundError,
+  PlarkError,
+  UsageError,
+} from '../src/core/errors.js';
+import { AuthManager } from '../src/session/auth.js';
+import { DaemonManager, type BrowserLauncher } from '../src/session/daemon.js';
+
+function makeMockLauncher(): BrowserLauncher {
+  return {
+    launch: vi.fn(async () => ({ pid: 1234, cdpUrl: 'http://127.0.0.1:9222' })),
+    isProcessAlive: vi.fn(() => false),
+    isCdpHealthy: vi.fn(async () => false),
+    stop: vi.fn(async () => {}),
+  };
+}
+
+describe('root CLI (createProgram & runCli)', () => {
+  let tmpDir: string;
+  let deps: AppDeps;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'plark-cli-test-'));
+    const configStore = new ConfigStore(tmpDir);
+    const daemonManager = new DaemonManager(configStore, makeMockLauncher());
+    const authManager = new AuthManager(configStore, daemonManager);
+    deps = { configStore, daemonManager, authManager };
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('registers auth, daemon, and debug subcommand trees and global options', () => {
+    const program = createProgram(deps);
+    const commandNames = program.commands.map((c) => c.name());
+    expect(commandNames).toEqual(expect.arrayContaining(['auth', 'daemon', 'debug']));
+
+    const authCmd = program.commands.find((c) => c.name() === 'auth');
+    expect(authCmd?.commands.map((c) => c.name())).toEqual(
+      expect.arrayContaining(['login', 'status', 'logout']),
+    );
+
+    const daemonCmd = program.commands.find((c) => c.name() === 'daemon');
+    expect(daemonCmd?.commands.map((c) => c.name())).toEqual(
+      expect.arrayContaining(['start', 'stop', 'status']),
+    );
+
+    const debugCmd = program.commands.find((c) => c.name() === 'debug');
+    expect(debugCmd?.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['probe']));
+
+    const optionFlags = program.options.map((o) => o.long);
+    expect(optionFlags).toEqual(expect.arrayContaining(['--format', '--timeout']));
+  });
+
+  it('validates global --format and --timeout options and forwards --format to subcommands', async () => {
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    const code = await runCli(
+      ['node', 'plark', '--format', 'text', '--timeout', '5000', 'auth', 'status'],
+      deps,
+    );
+    expect(code).toBe(ExitCode.OK);
+    expect(stderrWrites).toEqual([]);
+    expect(stdoutWrites.join('')).toContain('authenticated: false');
+    expect(stdoutWrites.join('')).toContain('daemonRunning: false');
+
+    const badFormatCode = await runCli(
+      ['node', 'plark', '--format', 'yaml', 'auth', 'status'],
+      deps,
+    );
+    expect(badFormatCode).toBe(ExitCode.USAGE);
+    const badFormatPayload = JSON.parse(stderrWrites.at(-1)!);
+    expect(badFormatPayload.error.code).toBe('USAGE_ERROR');
+
+    const badTimeoutCode = await runCli(
+      ['node', 'plark', '--timeout', '-10', 'auth', 'status'],
+      deps,
+    );
+    expect(badTimeoutCode).toBe(ExitCode.USAGE);
+    const badTimeoutPayload = JSON.parse(stderrWrites.at(-1)!);
+    expect(badTimeoutPayload.error.code).toBe('USAGE_ERROR');
+  });
+
+  it('maps PlarkError subclasses to exact exit codes and structured stderr JSON', async () => {
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(
+      new PlarkError('generic failure', 'CUSTOM_FAIL', ExitCode.ERROR, { step: 'status' }),
+    );
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.ERROR);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'CUSTOM_FAIL',
+        message: 'generic failure',
+        details: { step: 'status' },
+      },
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(
+      new AuthExpiredError('session expired'),
+    );
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.AUTH_EXPIRED);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'AUTH_EXPIRED',
+        message: 'session expired',
+      },
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(
+      new UsageError('bad input', { field: 'url' }),
+    );
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'USAGE_ERROR',
+        message: 'bad input',
+        details: { field: 'url' },
+      },
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(new NotFoundError('missing doc'));
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.NOT_FOUND);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'NOT_FOUND',
+        message: 'missing doc',
+      },
+    });
+  });
+
+  it('maps Commander usage errors to exit code 2 and unexpected errors to exit code 1', async () => {
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    expect(await runCli(['node', 'plark', '--bogus-flag'], deps)).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!).error.code).toBe('USAGE_ERROR');
+
+    expect(await runCli(['node', 'plark', 'unknown-subcommand'], deps)).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!).error.code).toBe('USAGE_ERROR');
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(new Error('unexpected crash'));
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.ERROR);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'unexpected crash',
+      },
+    });
+  });
+
+  it('redacts cookies and secrets from structured error output', async () => {
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockRejectedValueOnce(
+      new PlarkError('request failed with session=topsecret123', 'REQ_FAIL', ExitCode.ERROR, {
+        cookie: 'bear-session=verysecret',
+        authorization: 'Bearer abcdef',
+      }),
+    );
+
+    expect(await runCli(['node', 'plark', 'auth', 'status'], deps)).toBe(ExitCode.ERROR);
+    const raw = stderrWrites.at(-1)!;
+    expect(raw).not.toContain('topsecret123');
+    expect(raw).not.toContain('verysecret');
+    expect(raw).not.toContain('abcdef');
+  });
+
+  it('returns exit code 0 on --help', async () => {
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    expect(await runCli(['node', 'plark', '--help'], deps)).toBe(ExitCode.OK);
+  });
+});

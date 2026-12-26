@@ -225,7 +225,9 @@ describe('BaseRecordService and CLI base record/attachment commands', () => {
     expect(recordCalls[0]?.path).toBe('/space/api/v1/bitable/bascnTest123/records');
     expect(recordCalls[0]?.query).toEqual({
       tableId: 'tblMain',
+      tableID: 'tblMain',
       viewId: 'vewGrid',
+      viewID: 'vewGrid',
       offset: 0,
       limit: 2,
     });

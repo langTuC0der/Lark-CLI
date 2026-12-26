@@ -330,7 +330,8 @@ export function buildRecordsQuery(params: {
 }): Record<string, string | number | boolean> {
   return {
     tableId: params.tableId,
-    ...(params.viewId ? { viewId: params.viewId } : {}),
+    tableID: params.tableId,
+    ...(params.viewId ? { viewId: params.viewId, viewID: params.viewId } : {}),
     offset: params.offset ?? 0,
     limit: params.limit ?? 100,
     ...(params.pageToken ? { pageToken: params.pageToken } : {}),

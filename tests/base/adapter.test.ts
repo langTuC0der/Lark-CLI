@@ -289,8 +289,15 @@ describe('BaseAdapter', () => {
     expect(created.name).toBe('Q1 Roadmap');
     expect(requests[0]).toMatchObject({
       method: 'POST',
-      path: '/space/api/explorer/create_obj/',
-      body: { type: 8, name: 'Q1 Roadmap', folder_token: 'fldRoot' },
+      path: '/space/api/wiki/v2/tree/create_node/',
+      body: {
+        title: 'Q1 Roadmap',
+        ua_type: 'Web',
+        scene: 'wiki_create',
+        node_type: 0,
+        obj_type: 8,
+        parent_wiki_token: 'fldRoot',
+      },
     });
 
     const copied = await adapter.copyApp('bascnTest123', { name: 'Roadmap Copy' });

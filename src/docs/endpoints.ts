@@ -53,7 +53,7 @@ export const DocsEndpoints = {
     return '/space/api/comment/update/';
   },
   createObj(): string {
-    return '/space/api/explorer/create_obj/';
+    return '/space/api/wiki/v2/tree/create_node/';
   },
   userChange(): string {
     return '/space/api/docx/blocks/user_change';
@@ -165,12 +165,15 @@ export function buildCommentResolvePayload(docToken: string, commentId: string) 
   };
 }
 
-/** Builds POST body for `POST /space/api/explorer/create_obj/`. */
+/** Builds POST body for `POST /space/api/wiki/v2/tree/create_node/` (Lark My Document Library / Wiki). */
 export function buildCreateObjPayload(title: string, folderToken?: string) {
   return {
-    type: DocxObjType,
-    name: title,
-    ...(folderToken ? { folder_token: folderToken } : {}),
+    title,
+    ua_type: 'Web' as const,
+    scene: 'wiki_create' as const,
+    node_type: 0 as const,
+    obj_type: DocxObjType,
+    ...(folderToken ? { parent_wiki_token: folderToken } : {}),
   };
 }
 

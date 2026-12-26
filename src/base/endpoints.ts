@@ -22,9 +22,14 @@ export interface ViewDetailsPayload {
 }
 
 export interface CreateAppPayload {
-  type: number;
-  name: string;
-  folder_token: string;
+  title: string;
+  ua_type: 'Web';
+  scene: 'wiki_create';
+  node_type: 0;
+  obj_type: number;
+  time_zone: string;
+  ext_info_str: string;
+  parent_wiki_token?: string;
 }
 
 export interface CopyAppPayload {
@@ -64,7 +69,7 @@ export const BaseEndpoints = {
     return '/space/api/bitable/views/';
   },
   createApp(): string {
-    return '/space/api/explorer/create_obj/';
+    return '/space/api/wiki/v2/tree/create_node/';
   },
   copyApp(): string {
     return '/space/api/explorer/v2/file/copy/';
@@ -104,15 +109,20 @@ export function buildViewDetailsPayload(params: {
   };
 }
 
-/** Builds POST body for `/space/api/explorer/create_obj/`. */
+/** Builds POST body for `/space/api/wiki/v2/tree/create_node/` (Lark My Document Library / Wiki). */
 export function buildCreateAppPayload(params: {
   name: string;
   folderToken?: string;
 }): CreateAppPayload {
   return {
-    type: BitableObjType,
-    name: params.name,
-    folder_token: params.folderToken ?? '',
+    title: params.name,
+    ua_type: 'Web',
+    scene: 'wiki_create',
+    node_type: 0,
+    obj_type: BitableObjType,
+    time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    ext_info_str: '{"platform":"web"}',
+    ...(params.folderToken ? { parent_wiki_token: params.folderToken } : {}),
   };
 }
 

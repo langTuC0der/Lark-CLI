@@ -279,21 +279,69 @@ export class DocsAdapter {
         'UI_FALLBACK_UNAVAILABLE',
       );
     }
-    return this.uiFallback.withPage(`/docx/${encodeURIComponent(docToken)}`, async (page: PageLike) => {
-      return page.evaluate(
-        (payload) => {
-          const g = globalThis as {
-            __plarkDocUpdate?: (input: typeof payload) => unknown;
-            document?: { body?: { innerText?: string } };
-          };
-          if (typeof g.__plarkDocUpdate === 'function') {
-            return g.__plarkDocUpdate(payload);
-          }
-          return { applied: true, length: payload.content.length };
-        },
-        { docToken, mode, content, blockId },
+    const result = await this.uiFallback.withPage(
+      `/docx/${encodeURIComponent(docToken)}`,
+      async (page: PageLike) => {
+        return page.evaluate(
+          (payload) => {
+            const g = globalThis as {
+              __plarkDocUpdate?: (input: typeof payload) => unknown;
+              document?: {
+                querySelector?: (selector: string) => {
+                  textContent?: string | null;
+                  focus?: () => void;
+                } | null;
+              };
+            };
+            if (typeof g.__plarkDocUpdate === 'function') {
+              return g.__plarkDocUpdate(payload);
+            }
+            const editable = g.document?.querySelector?.('[contenteditable="true"]');
+            if (editable) {
+              editable.focus?.();
+              if (payload.mode === 'replace') {
+                editable.textContent = payload.content;
+                return { applied: true, length: payload.content.length };
+              }
+              if (payload.mode === 'append') {
+                const existing = editable.textContent ?? '';
+                editable.textContent = existing ? `${existing}\n${payload.content}` : payload.content;
+                return { applied: true, length: payload.content.length };
+              }
+              return {
+                applied: false,
+                reason: 'Block-level patch requires __plarkDocUpdate or collaborative editor state.',
+              };
+            }
+            return {
+              applied: false,
+              reason:
+                'No editable Lark Docx container ([contenteditable="true"]) or __plarkDocUpdate hook found.',
+            };
+          },
+          { docToken, mode, content, blockId },
+        );
+      },
+    );
+
+    if (
+      result &&
+      typeof result === 'object' &&
+      'applied' in result &&
+      (result as { applied?: unknown }).applied === false
+    ) {
+      const reason =
+        (result as { reason?: string }).reason ??
+        'UI fallback could not apply the document update.';
+      throw new PlarkError(reason, 'DOCS_UI_FALLBACK_FAILED', ExitCode.ERROR, result);
+    }
+    if (result === undefined || result === null) {
+      throw new PlarkError(
+        'UI fallback did not return an update confirmation.',
+        'DOCS_UI_FALLBACK_FAILED',
       );
-    });
+    }
+    return result;
   }
 
   /** Fetches document blocks/JSON or converts to Markdown (falling back to UI export for embedded nodes). */
@@ -458,8 +506,43 @@ export class DocsAdapter {
       );
     }
 
-    const { docToken, wikiToken } = await this.resolveDocTarget(docInput);
     const parsed = markdownToBlocks(opts.content);
+    const trimmedBlockId = opts.blockId?.trim();
+
+    if (opts.mode === 'patch') {
+      if (!trimmedBlockId) {
+        throw new UsageError('Missing required --block-id when --mode is "patch".');
+      }
+      if (parsed.blocks.length === 0) {
+        throw new UsageError('Patch content must produce at least one block.');
+      }
+      const childIds = new Set<string>();
+      for (const blk of parsed.blocks) {
+        const data = blk.data ?? blk;
+        if (Array.isArray(data.children)) {
+          for (const cid of data.children) {
+            childIds.add(cid);
+          }
+        }
+        if (data.cell_set && typeof data.cell_set === 'object') {
+          for (const cell of Object.values(data.cell_set)) {
+            if (cell?.block_id) {
+              childIds.add(cell.block_id);
+            }
+          }
+        }
+      }
+      const topLevelBlocks = parsed.blocks.filter(
+        (blk) => (blk.data?.type ?? blk.type) !== 'page' && !childIds.has(blk.id),
+      );
+      if (topLevelBlocks.length > 1) {
+        throw new UsageError(
+          'Patch mode supports updating a single block; provide single-block content or use --mode replace/append.',
+        );
+      }
+    }
+
+    const { docToken, wikiToken } = await this.resolveDocTarget(docInput);
 
     if (opts.dryRun) {
       return {
@@ -468,7 +551,7 @@ export class DocsAdapter {
         docToken,
         ...(wikiToken ? { wikiToken } : {}),
         mode: opts.mode,
-        ...(opts.blockId ? { blockId: opts.blockId } : {}),
+        ...(trimmedBlockId ? { blockId: trimmedBlockId } : {}),
         blockCount: parsed.blocks.length,
         localImagePaths: parsed.localImagePaths,
         blocks: parsed.blocks,
@@ -479,35 +562,41 @@ export class DocsAdapter {
 
     let fallbackReason: unknown;
     try {
+      const current = await this.fetchClientVars(docToken);
       let pageVersion = 1;
       let existingChildren: string[] = [];
       let targetBlockVersion = 1;
+      let targetParentId = docToken;
 
-      try {
-        const current = await this.fetchClientVars(docToken);
-        const pageEntry = current.blockMap[docToken];
-        if (pageEntry && typeof pageEntry === 'object') {
-          pageVersion = pageEntry.version ?? 1;
-          const pageData = 'data' in pageEntry && pageEntry.data ? pageEntry.data : (pageEntry as DocxBlock);
-          existingChildren = Array.isArray(pageData.children) ? pageData.children : [];
-        }
-        if (opts.blockId && current.blockMap[opts.blockId]) {
-          targetBlockVersion = current.blockMap[opts.blockId].version ?? 1;
-        }
-      } catch (err) {
-        if (err instanceof AuthExpiredError || err instanceof NotFoundError || err instanceof UsageError) {
-          throw err;
+      const pageEntry = current.blockMap[docToken];
+      if (pageEntry && typeof pageEntry === 'object') {
+        pageVersion = pageEntry.version ?? 1;
+        const pageData = 'data' in pageEntry && pageEntry.data ? pageEntry.data : (pageEntry as DocxBlock);
+        existingChildren = Array.isArray(pageData.children) ? pageData.children : [];
+      }
+      if (trimmedBlockId && current.blockMap[trimmedBlockId]) {
+        const targetEntry = current.blockMap[trimmedBlockId];
+        targetBlockVersion = targetEntry.version ?? 1;
+        const targetData =
+          'data' in targetEntry && targetEntry.data ? targetEntry.data : (targetEntry as DocxBlock);
+        if (typeof targetData.parent_id === 'string' && targetData.parent_id) {
+          targetParentId = targetData.parent_id;
         }
       }
 
       const firstBlock = parsed.blocks[0];
       const patchBlock =
-        opts.mode === 'patch' && opts.blockId && firstBlock
-          ? {
-              blockId: opts.blockId,
-              version: targetBlockVersion,
-              data: firstBlock.data ? { ...firstBlock.data, parent_id: docToken } : { ...firstBlock, parent_id: docToken },
-            }
+        opts.mode === 'patch' && trimmedBlockId && firstBlock
+          ? (() => {
+              const rawFirst = firstBlock.data ? { ...firstBlock.data } : { ...firstBlock };
+              delete rawFirst.id;
+              delete rawFirst.version;
+              return {
+                blockId: trimmedBlockId,
+                version: targetBlockVersion,
+                data: { ...rawFirst, parent_id: targetParentId },
+              };
+            })()
           : undefined;
 
       const payload = buildUserChangePayload({
@@ -532,7 +621,7 @@ export class DocsAdapter {
           docToken,
           ...(wikiToken ? { wikiToken } : {}),
           mode: opts.mode,
-          ...(opts.blockId ? { blockId: opts.blockId } : {}),
+          ...(trimmedBlockId ? { blockId: trimmedBlockId } : {}),
           transport: 'internal_api',
           blockCount: parsed.blocks.length,
           uploadedMedia,
@@ -548,12 +637,12 @@ export class DocsAdapter {
     }
 
     if (this.uiFallback) {
-      const uiResult = await this.updateViaUiFallback(docToken, opts.mode, opts.content, opts.blockId);
+      const uiResult = await this.updateViaUiFallback(docToken, opts.mode, opts.content, trimmedBlockId);
       return {
         docToken,
         ...(wikiToken ? { wikiToken } : {}),
         mode: opts.mode,
-        ...(opts.blockId ? { blockId: opts.blockId } : {}),
+        ...(trimmedBlockId ? { blockId: trimmedBlockId } : {}),
         transport: 'ui_fallback',
         blockCount: parsed.blocks.length,
         uploadedMedia,

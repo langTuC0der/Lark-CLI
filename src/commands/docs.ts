@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { Command } from 'commander';
 import { UsageError } from '../core/errors.js';
 import { readTextInput } from '../core/input.js';
@@ -29,11 +30,86 @@ function getRootCommand(cmd: Command): Command {
 
 const VALID_OUTPUT_FORMATS = new Set<OutputFormat>(['json', 'markdown', 'text']);
 
+function parseFormatFlagsInSlice(tokens: string[]): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') {
+      break;
+    }
+    if (tok === '--format' && i + 1 < tokens.length) {
+      found = tokens[i + 1];
+      i += 1;
+    } else if (tok.startsWith('--format=')) {
+      found = tok.slice('--format='.length);
+    }
+  }
+  return found;
+}
+
+function getRawArgs(cmd: Command): string[] {
+  const raw = (cmd as unknown as { rawArgs?: unknown }).rawArgs;
+  return Array.isArray(raw) ? (raw as string[]) : [];
+}
+
+function resolveScopedFormats(
+  cmd: Command,
+  subcommandName: string,
+  subFormat: string | undefined,
+  deps: AppDeps,
+): { subFormat?: string; rootOutputFormat: OutputFormat; hasExplicitRootFormat: boolean } {
+  const root = getRootCommand(cmd);
+  const rawArgs = getRawArgs(root);
+  const subIdx = rawArgs.indexOf(subcommandName);
+
+  const rootFormatBeforeSub =
+    subIdx >= 0 ? parseFormatFlagsInSlice(rawArgs.slice(0, subIdx)) : undefined;
+  const subFormatAfterSub =
+    subIdx >= 0 ? parseFormatFlagsInSlice(rawArgs.slice(subIdx + 1)) : undefined;
+
+  const resolvedSubFormat = subFormat ?? subFormatAfterSub;
+
+  if (deps.getFormat) {
+    return {
+      subFormat: resolvedSubFormat,
+      rootOutputFormat: deps.getFormat(cmd),
+      hasExplicitRootFormat: true,
+    };
+  }
+
+  const fallbackRootFmt = root.opts().format as OutputFormat | undefined;
+  const candidateRootFmt =
+    rootFormatBeforeSub ?? (subFormat !== undefined ? fallbackRootFmt : undefined);
+  const hasExplicitRootFormat =
+    rootFormatBeforeSub !== undefined ||
+    (subFormat !== undefined &&
+      typeof root.getOptionValueSource === 'function' &&
+      root.getOptionValueSource('format') === 'cli');
+
+  const rootOutputFormat =
+    candidateRootFmt && VALID_OUTPUT_FORMATS.has(candidateRootFmt as OutputFormat)
+      ? (candidateRootFmt as OutputFormat)
+      : fallbackRootFmt && VALID_OUTPUT_FORMATS.has(fallbackRootFmt) && !resolvedSubFormat
+        ? fallbackRootFmt
+        : 'json';
+
+  return {
+    subFormat: resolvedSubFormat,
+    rootOutputFormat,
+    hasExplicitRootFormat,
+  };
+}
+
 function resolveRootOutputFormat(cmd: Command, deps: AppDeps): OutputFormat {
   if (deps.getFormat) {
     return deps.getFormat(cmd);
   }
   const root = getRootCommand(cmd);
+  const rawArgs = getRawArgs(root);
+  const rawFmt = parseFormatFlagsInSlice(rawArgs);
+  if (rawFmt && VALID_OUTPUT_FORMATS.has(rawFmt as OutputFormat)) {
+    return rawFmt as OutputFormat;
+  }
   const rootFmt = root.opts().format as OutputFormat | undefined;
   return rootFmt && VALID_OUTPUT_FORMATS.has(rootFmt) ? rootFmt : 'json';
 }
@@ -51,33 +127,32 @@ function parsePositiveInt(raw: string, flagName: string): number {
   return parsed;
 }
 
-function resolveCliSubOption(cmd: Command, subValue: string | undefined): string | undefined {
-  if (subValue !== undefined) {
-    return subValue;
-  }
-  const root = getRootCommand(cmd);
-  const source =
-    typeof root.getOptionValueSource === 'function' ? root.getOptionValueSource('format') : undefined;
-  if (source === 'cli') {
-    return root.opts().format as string | undefined;
-  }
-  return undefined;
-}
-
 function resolveFetchTargetFormat(
   cmd: Command,
-  subFormat: string | undefined,
+  subFormatOpt: string | undefined,
+  deps: AppDeps,
 ): { fetchFormat: DocFetchFormat; outputFormat: OutputFormat } {
-  const explicit = resolveCliSubOption(cmd, subFormat);
-  if (explicit === undefined) {
+  const { subFormat, rootOutputFormat, hasExplicitRootFormat } = resolveScopedFormats(
+    cmd,
+    '+fetch',
+    subFormatOpt,
+    deps,
+  );
+  if (subFormat !== undefined) {
+    return {
+      fetchFormat: subFormat as DocFetchFormat,
+      outputFormat: subFormat === 'markdown' ? 'markdown' : rootOutputFormat,
+    };
+  }
+  if (!hasExplicitRootFormat) {
     return { fetchFormat: 'markdown', outputFormat: 'markdown' };
   }
-  if (subFormat === undefined && explicit === 'text') {
+  if (rootOutputFormat === 'text') {
     return { fetchFormat: 'markdown', outputFormat: 'text' };
   }
   return {
-    fetchFormat: explicit as DocFetchFormat,
-    outputFormat: explicit === 'markdown' ? 'markdown' : 'json',
+    fetchFormat: rootOutputFormat as DocFetchFormat,
+    outputFormat: rootOutputFormat,
   };
 }
 
@@ -96,7 +171,7 @@ export function registerDocsCommands(program: Command, deps: AppDeps): void {
         opts: { doc: string; format?: string; downloadMedia?: string },
         cmd: Command,
       ) => {
-        const { fetchFormat, outputFormat } = resolveFetchTargetFormat(cmd, opts.format);
+        const { fetchFormat, outputFormat } = resolveFetchTargetFormat(cmd, opts.format, deps);
         const result = await getDocsAdapter(deps).fetch(opts.doc, {
           format: fetchFormat,
           downloadMediaDir: opts.downloadMedia,
@@ -141,10 +216,13 @@ export function registerDocsCommands(program: Command, deps: AppDeps): void {
           opts.content !== undefined || opts.file !== undefined
             ? await readTextInput({ content: opts.content, file: opts.file })
             : '';
+        const baseDir =
+          opts.file && opts.file !== '-' ? path.dirname(path.resolve(opts.file)) : undefined;
         const result = await getDocsAdapter(deps).create({
           title: opts.title,
           content,
           folderToken: opts.folderToken,
+          ...(baseDir ? { baseDir } : {}),
         });
         emitDocsResult(result, cmd, deps);
       },
@@ -172,11 +250,14 @@ export function registerDocsCommands(program: Command, deps: AppDeps): void {
         cmd: Command,
       ) => {
         const content = await readTextInput({ content: opts.content, file: opts.file });
+        const baseDir =
+          opts.file && opts.file !== '-' ? path.dirname(path.resolve(opts.file)) : undefined;
         const result = await getDocsAdapter(deps).update(opts.doc, {
           mode: opts.mode as DocUpdateMode,
           content,
           blockId: opts.blockId,
           dryRun: opts.dryRun,
+          ...(baseDir ? { baseDir } : {}),
         });
         emitDocsResult(result, cmd, deps);
       },
@@ -260,17 +341,20 @@ export function registerDocsCommands(program: Command, deps: AppDeps): void {
     .option('--format <format>', 'Export format (md|docx|pdf)')
     .requiredOption('--out <path>', 'Destination output file path')
     .action(async (opts: { doc: string; format?: string; out: string }, cmd: Command) => {
-      const exportFormat = resolveCliSubOption(cmd, opts.format);
-      if (!exportFormat) {
+      const { subFormat, rootOutputFormat } = resolveScopedFormats(
+        cmd,
+        '+export',
+        opts.format,
+        deps,
+      );
+      if (!subFormat) {
         throw new UsageError('Missing required --format <md|docx|pdf> option.');
       }
       const result = await getDocsAdapter(deps).exportDoc(
         opts.doc,
-        exportFormat as DocExportFormat,
+        subFormat as DocExportFormat,
         opts.out,
       );
-      const outputFmt =
-        opts.format === undefined && resolveRootOutputFormat(cmd, deps) === 'text' ? 'text' : 'json';
-      emitDocsResult(result, cmd, deps, outputFmt);
+      emitDocsResult(result, cmd, deps, rootOutputFormat);
     });
 }

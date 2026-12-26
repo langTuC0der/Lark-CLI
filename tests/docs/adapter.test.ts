@@ -803,4 +803,249 @@ describe('DocsAdapter & plark docs CLI', () => {
     });
     expect(requests.some((r) => r.path === DocsEndpoints.userChange())).toBe(true);
   });
+
+  it('throws DOCS_UI_FALLBACK_FAILED instead of silent success when UI fallback has no editor DOM/hook', async () => {
+    const { api } = makeMockApi({ rejectUserChange: true });
+    const executingUiFallback = {
+      withPage: vi.fn(async (_url: string, fn: (page: PageLike) => Promise<unknown>) => {
+        const page: PageLike = {
+          url: () => 'https://acme.larksuite.com/docx/docTarget1',
+          goto: vi.fn(async () => {}),
+          evaluate: vi.fn(async (pageFn, arg) => pageFn(arg)),
+          close: vi.fn(async () => {}),
+        };
+        return fn(page);
+      }),
+    } as unknown as UiFallbackRunner;
+
+    const { docsAdapter } = createTestProgram(api, executingUiFallback);
+
+    await expect(
+      docsAdapter.update('docTarget1', {
+        mode: 'append',
+        content: 'New paragraph',
+      }),
+    ).rejects.toMatchObject({
+      code: 'DOCS_UI_FALLBACK_FAILED',
+      exitCode: ExitCode.ERROR,
+    });
+  });
+
+  it('validates patch mode requirements, preserves target parent_id, and propagates client_vars failures', async () => {
+    const { api, requests } = makeMockApi();
+    const { docsAdapter } = createTestProgram(api);
+
+    // Missing --block-id in patch mode -> UsageError
+    await expect(
+      docsAdapter.update('docTarget1', { mode: 'patch', content: 'Updated' }),
+    ).rejects.toBeInstanceOf(UsageError);
+
+    // Empty patch content -> UsageError
+    await expect(
+      docsAdapter.update('docTarget1', { mode: 'patch', blockId: 'blk_p1', content: '   ' }),
+    ).rejects.toBeInstanceOf(UsageError);
+
+    // Multi-block patch content -> UsageError
+    await expect(
+      docsAdapter.update('docTarget1', {
+        mode: 'patch',
+        blockId: 'blk_p1',
+        content: '# Heading\n\nSecond block',
+      }),
+    ).rejects.toBeInstanceOf(UsageError);
+
+    expect(requests).toHaveLength(0);
+
+    // Mock client_vars returning a nested block whose parent_id is NOT docToken
+    const customApi = {
+      ...api,
+      request: vi.fn(async (req: ApiRequest) => {
+        if (req.path === DocsEndpoints.clientVars()) {
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              code: 0,
+              data: {
+                id: 'docParentTest',
+                has_more: false,
+                block_sequence: ['docParentTest', 'blk_callout', 'blk_nested'],
+                block_map: {
+                  docParentTest: {
+                    id: 'docParentTest',
+                    version: 4,
+                    data: { type: 'page', children: ['blk_callout'] },
+                  },
+                  blk_callout: {
+                    id: 'blk_callout',
+                    version: 2,
+                    data: { type: 'callout', parent_id: 'docParentTest', children: ['blk_nested'] },
+                  },
+                  blk_nested: {
+                    id: 'blk_nested',
+                    version: 7,
+                    data: { type: 'text', parent_id: 'blk_callout', text: { text: 'old' } },
+                  },
+                },
+              },
+            },
+          };
+        }
+        return (api.request as ReturnType<typeof vi.fn>)(req);
+      }),
+    } as unknown as InternalApiClient;
+
+    const { docsAdapter: customAdapter } = createTestProgram(customApi);
+    await customAdapter.update('docParentTest', {
+      mode: 'patch',
+      blockId: 'blk_nested',
+      content: 'Patched nested text',
+    });
+
+    const userChangeCall = (customApi.request as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => c[0] as ApiRequest)
+      .find((r) => r.path === DocsEndpoints.userChange());
+    expect(userChangeCall).toBeDefined();
+    const changeMap = (userChangeCall!.body as { change_map: Record<string, { version: number; payload: { ops: Array<{ action: { oi: { parent_id: string } } }> } }> }).change_map;
+    expect(changeMap.blk_nested.version).toBe(7);
+    expect(changeMap.blk_nested.payload.ops[0].action.oi.parent_id).toBe('blk_callout');
+
+    // client_vars non-auth/not-found failure is NOT swallowed into pageVersion=1/existingChildren=[]
+    const failingClientVarsApi = {
+      ...api,
+      request: vi.fn(async (req: ApiRequest) => {
+        if (req.path === DocsEndpoints.clientVars()) {
+          throw new PlarkError('Temporary client_vars error', 'DOCS_API_ERROR', ExitCode.ERROR);
+        }
+        return (api.request as ReturnType<typeof vi.fn>)(req);
+      }),
+    } as unknown as InternalApiClient;
+
+    const { docsAdapter: failingAdapter } = createTestProgram(failingClientVarsApi);
+    await expect(
+      failingAdapter.update('docParentTest', { mode: 'replace', content: 'Replacement' }),
+    ).rejects.toMatchObject({ code: 'DOCS_API_ERROR' });
+    const calledPaths = (failingClientVarsApi.request as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c) => (c[0] as ApiRequest).path,
+    );
+    expect(calledPaths).not.toContain(DocsEndpoints.userChange());
+  });
+
+  it('resolves relative local image paths against --file directory on +create and +update', async () => {
+    const { api, requests } = makeMockApi();
+    const { program } = createTestProgram(api);
+
+    const nestedDir = path.join(tmpDir, 'nested', 'docs');
+    await fs.mkdir(path.join(nestedDir, 'assets'), { recursive: true });
+    await fs.writeFile(path.join(nestedDir, 'assets', 'rel.png'), 'png-data', 'utf8');
+    const mdFile = path.join(nestedDir, 'guide.md');
+    await fs.writeFile(mdFile, '# Guide\n\n![diagram](./assets/rel.png)\n', 'utf8');
+
+    await program.parseAsync([
+      'node',
+      'plark',
+      'docs',
+      '+create',
+      '--title',
+      'Relative Image Guide',
+      '--file',
+      mdFile,
+    ]);
+
+    const uploadPrep = requests.find((r) => r.path === '/space/api/box/upload/prepare/');
+    expect(uploadPrep?.body).toMatchObject({
+      mount_point: 'docx_image',
+      mount_node_token: 'docCreated123',
+      name: 'rel.png',
+    });
+
+    const { program: progUpdate } = createTestProgram(api);
+    await progUpdate.parseAsync([
+      'node',
+      'plark',
+      'docs',
+      '+update',
+      '--doc',
+      'docCreated123',
+      '--mode',
+      'append',
+      '--file',
+      mdFile,
+    ]);
+    const uploadPrepCalls = requests.filter((r) => r.path === '/space/api/box/upload/prepare/');
+    expect(uploadPrepCalls).toHaveLength(2);
+  });
+
+  it('scopes +export --format strictly to the subcommand and honors root --format and deps.getFormat', async () => {
+    const { api } = makeMockApi();
+    const { program } = createTestProgram(api);
+
+    // Root --format json before docs +export must NOT be treated as export format when subcommand --format is missing
+    await expect(
+      program.parseAsync([
+        'node',
+        'plark',
+        '--format',
+        'json',
+        'docs',
+        '+export',
+        '--doc',
+        'docMeta1',
+        '--out',
+        path.join(tmpDir, 'missing-fmt.pdf'),
+      ]),
+    ).rejects.toThrow(/Missing required --format/);
+
+    // Root --format text before docs +export --format pdf renders text output while exporting PDF
+    const { program: textProg } = createTestProgram(api);
+    const outPdf = path.join(tmpDir, 'text-out.pdf');
+    await textProg.parseAsync([
+      'node',
+      'plark',
+      '--format',
+      'text',
+      'docs',
+      '+export',
+      '--doc',
+      'docMeta1',
+      '--format',
+      'pdf',
+      '--out',
+      outPdf,
+    ]);
+    const textOutput = stdoutWrites.at(-1)!;
+    expect(textOutput).toContain('docToken: docMeta1');
+    expect(textOutput).toContain('format: pdf');
+
+    // deps.getFormat is respected rather than overridden to json
+    const customConfig = new ConfigStore(tmpDir);
+    const customDaemon = new DaemonManager(customConfig, makeMockLauncher());
+    const customAuth = new AuthManager(customConfig, customDaemon);
+    const customMedia = new MediaService(api);
+    const customAdapter = new DocsAdapter(api, customMedia);
+    const customProgram = new Command().name('plark').exitOverride().option('--format <format>', 'Output', 'json');
+    registerDocsCommands(customProgram, {
+      configStore: customConfig,
+      daemonManager: customDaemon,
+      authManager: customAuth,
+      apiClient: api,
+      mediaService: customMedia,
+      docsAdapter: customAdapter,
+      getFormat: () => 'markdown',
+    });
+    const outMd = path.join(tmpDir, 'custom-fmt.pdf');
+    await customProgram.parseAsync([
+      'node',
+      'plark',
+      'docs',
+      '+export',
+      '--doc',
+      'docMeta1',
+      '--format',
+      'pdf',
+      '--out',
+      outMd,
+    ]);
+    expect(stdoutWrites.at(-1)!).toContain('```json');
+  });
 });

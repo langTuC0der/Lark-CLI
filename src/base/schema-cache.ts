@@ -336,6 +336,29 @@ export class BaseSchemaCache {
 
   constructor(private readonly api: InternalApiClient) {}
 
+  /** Invalidates cached schema for a specific table or all tables of a Base. */
+  invalidate(baseToken: string, tableId?: string): void {
+    const cleanBase = baseToken.trim();
+    if (!cleanBase) {
+      return;
+    }
+    if (tableId !== undefined) {
+      this.cache.delete(`${cleanBase}:${tableId.trim()}`);
+      return;
+    }
+    const prefix = `${cleanBase}:`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key);
+      }
+    }
+  }
+
+  /** Clears all cached Base table schemas. */
+  clear(): void {
+    this.cache.clear();
+  }
+
   /** Fetches (or returns cached) field definitions for a Base table. */
   async getFields(baseToken: string, tableId: string, forceRefresh = false): Promise<BaseFieldDef[]> {
     const cleanBase = baseToken.trim();

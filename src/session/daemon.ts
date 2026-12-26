@@ -176,6 +176,8 @@ async function launchChromiumDaemon(
       '--remote-debugging-port=0',
       `--user-data-dir=${profileDir}`,
       '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
       '--no-first-run',
       '--no-default-browser-check',
     ],

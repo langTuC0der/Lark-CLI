@@ -12,20 +12,45 @@ const NON_WORKSPACE_HOSTS = new Set([
   'accounts.larksuite.com',
   'login.larksuite.com',
   'passport.larksuite.com',
+  'open.larksuite.com',
   'www.feishu.cn',
   'feishu.cn',
   'accounts.feishu.cn',
   'passport.feishu.cn',
+  'open.feishu.cn',
   'www.larkoffice.com',
   'larkoffice.com',
   'accounts.larkoffice.com',
   'passport.larkoffice.com',
+  'open.larkoffice.com',
 ]);
 
-const LOGIN_PATH_PREFIXES = ['/accounts', '/login', '/passport', '/sso', '/oauth'];
+const LARK_WORKSPACE_DOMAIN_SUFFIXES = ['.larksuite.com', '.feishu.cn', '.larkoffice.com'];
+const LOGIN_HOST_PREFIXES = ['accounts.', 'login.', 'passport.', 'sso.', 'id.', 'auth.'];
+const LOGIN_PATH_PREFIXES = ['/accounts', '/login', '/passport', '/sso', '/oauth', '/saml'];
+const AUTH_SESSION_COOKIE_NAMES = new Set([
+  'session',
+  'bear-session',
+  '_csrf_token',
+  'lark_oapi_csrf_token',
+]);
 
-/** Returns true when a URL looks like an authenticated Lark workspace rather than a login/marketing page. */
-export function isAuthenticatedLarkUrl(rawUrl: string): boolean {
+function isNonWorkspaceHostOrPath(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase();
+  if (!host || NON_WORKSPACE_HOSTS.has(host)) {
+    return true;
+  }
+  if (LOGIN_HOST_PREFIXES.some((prefix) => host.startsWith(prefix))) {
+    return true;
+  }
+  const pathname = parsed.pathname.toLowerCase();
+  return LOGIN_PATH_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
+/** Returns true when a URL belongs to a recognized Lark/Feishu workspace domain (or explicit custom tenant host) and is not a login/SSO route. */
+export function isAuthenticatedLarkUrl(rawUrl: string, customTenantHost?: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -37,20 +62,44 @@ export function isAuthenticatedLarkUrl(rawUrl: string): boolean {
     return false;
   }
 
+  if (isNonWorkspaceHostOrPath(parsed)) {
+    return false;
+  }
+
   const host = parsed.hostname.toLowerCase();
-  if (!host || NON_WORKSPACE_HOSTS.has(host)) {
-    return false;
-  }
-  if (host.startsWith('accounts.') || host.startsWith('login.') || host.startsWith('passport.')) {
-    return false;
+  if (LARK_WORKSPACE_DOMAIN_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+    return true;
   }
 
-  const pathname = parsed.pathname.toLowerCase();
-  if (LOGIN_PATH_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))) {
+  return customTenantHost !== undefined && host === customTenantHost.toLowerCase();
+}
+
+/** Returns true when both the URL and browser cookies indicate an authenticated Lark workspace session. */
+export function hasAuthenticatedLarkSession(opts: {
+  url: string;
+  cookieNames: readonly string[];
+  customTenantHost?: string;
+}): boolean {
+  if (!isAuthenticatedLarkUrl(opts.url, opts.customTenantHost)) {
     return false;
   }
+  return opts.cookieNames.some((name) => AUTH_SESSION_COOKIE_NAMES.has(name));
+}
 
-  return true;
+function resolveCustomTenantHost(inputUrl: string): string | undefined {
+  try {
+    const parsed = new URL(inputUrl);
+    if (isNonWorkspaceHostOrPath(parsed)) {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (LARK_WORKSPACE_DOMAIN_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+      return undefined;
+    }
+    return host;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Injectable interactive browser login runner. */
@@ -65,6 +114,7 @@ async function runPlaywrightLogin(opts: {
   url: string;
   timeoutMs: number;
 }): Promise<{ tenantOrigin: string; userName?: string }> {
+  const customTenantHost = resolveCustomTenantHost(opts.url);
   const context = await chromium.launchPersistentContext(opts.profileDir, {
     headless: false,
   });
@@ -84,28 +134,35 @@ async function runPlaywrightLogin(opts: {
         throw new PlarkError('Login window was closed before authentication completed.', 'LOGIN_CANCELLED');
       }
       const currentUrl = page.url();
-      if (isAuthenticatedLarkUrl(currentUrl)) {
-        const tenantOrigin = new URL(currentUrl).origin;
-        await page.waitForLoadState('domcontentloaded').catch(() => {});
-        const userName = await page
-          .evaluate(() => {
-            const win = globalThis as unknown as {
-              User?: { name?: string };
-              __INITIAL_STATE__?: { user?: { name?: string; en_name?: string } };
-            };
-            const fromGlobal =
-              win.User?.name ?? win.__INITIAL_STATE__?.user?.name ?? win.__INITIAL_STATE__?.user?.en_name;
-            if (typeof fromGlobal === 'string' && fromGlobal.trim()) {
-              return fromGlobal.trim();
-            }
-            const metaName = document
-              .querySelector('meta[name="user-name"], meta[name="lark-user-name"]')
-              ?.getAttribute('content');
-            return metaName?.trim() || undefined;
-          })
-          .catch(() => undefined);
+      if (isAuthenticatedLarkUrl(currentUrl, customTenantHost)) {
+        const cookies = await context.cookies(currentUrl).catch(() => []);
+        const cookieNames = cookies.map((c) => c.name);
+        if (hasAuthenticatedLarkSession({ url: currentUrl, cookieNames, customTenantHost })) {
+          await page.waitForLoadState('domcontentloaded').catch(() => {});
+          const finalUrl = page.url();
+          if (isAuthenticatedLarkUrl(finalUrl, customTenantHost)) {
+            const tenantOrigin = new URL(finalUrl).origin;
+            const userName = await page
+              .evaluate(() => {
+                const win = globalThis as unknown as {
+                  User?: { name?: string };
+                  __INITIAL_STATE__?: { user?: { name?: string; en_name?: string } };
+                };
+                const fromGlobal =
+                  win.User?.name ?? win.__INITIAL_STATE__?.user?.name ?? win.__INITIAL_STATE__?.user?.en_name;
+                if (typeof fromGlobal === 'string' && fromGlobal.trim()) {
+                  return fromGlobal.trim();
+                }
+                const metaName = document
+                  .querySelector('meta[name="user-name"], meta[name="lark-user-name"]')
+                  ?.getAttribute('content');
+                return metaName?.trim() || undefined;
+              })
+              .catch(() => undefined);
 
-        return { tenantOrigin, userName };
+            return { tenantOrigin, userName };
+          }
+        }
       }
       await new Promise((r) => setTimeout(r, 500));
     }

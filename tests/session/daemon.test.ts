@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { Command } from 'commander';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -8,6 +9,8 @@ import { UsageError } from '../../src/core/errors.js';
 import {
   DaemonManager,
   DEFAULT_IDLE_TIMEOUT_MS,
+  isIdleExpired,
+  spawnIdleWatchdog,
   type BrowserLauncher,
   type DaemonMetadata,
 } from '../../src/session/daemon.js';
@@ -220,6 +223,88 @@ describe('DaemonManager', () => {
       ).rejects.toThrow(UsageError);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('enforces idle expiry in getStatus() and ensureRunning()', async () => {
+    await configStore.ensureDir();
+    const { daemonPath } = configStore.getPaths();
+    const expired: DaemonMetadata = {
+      pid: 2222,
+      cdpUrl: 'http://127.0.0.1:55557',
+      startedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      lastUsedAt: new Date(Date.now() - 16 * 60 * 1000).toISOString(),
+      idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+    };
+    await fs.writeFile(daemonPath, JSON.stringify(expired), 'utf8');
+
+    expect(isIdleExpired(expired)).toBe(true);
+
+    const launcher = makeMockLauncher({
+      launch: vi.fn(async () => ({ pid: 9990, cdpUrl: 'http://127.0.0.1:45555' })),
+      isProcessAlive: vi.fn(() => true),
+      isCdpHealthy: vi.fn(async () => true),
+    });
+    const manager = new DaemonManager(configStore, launcher);
+
+    await expect(manager.getStatus()).resolves.toEqual({ running: false });
+
+    const fresh = await manager.ensureRunning();
+    expect(launcher.stop).toHaveBeenCalledWith(2222);
+    expect(launcher.launch).toHaveBeenCalledTimes(1);
+    expect(fresh.pid).toBe(9990);
+    expect(fresh.cdpUrl).toBe('http://127.0.0.1:45555');
+  });
+
+  it('spawnIdleWatchdog terminates an idle process and removes daemon.json after idleTimeoutMs', async () => {
+    await configStore.ensureDir();
+    const { daemonPath } = configStore.getPaths();
+
+    const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+      stdio: 'ignore',
+    });
+    expect(dummy.pid).toBeDefined();
+    const targetPid = dummy.pid!;
+
+    try {
+      const meta: DaemonMetadata = {
+        pid: targetPid,
+        cdpUrl: 'http://127.0.0.1:55558',
+        startedAt: new Date(Date.now() - 1000).toISOString(),
+        lastUsedAt: new Date(Date.now() - 500).toISOString(),
+        idleTimeoutMs: 100,
+      };
+      await fs.writeFile(daemonPath, JSON.stringify(meta), 'utf8');
+
+      spawnIdleWatchdog(targetPid, daemonPath, 100);
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Watchdog did not terminate idle process')), 4000);
+        dummy.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+
+      // Poll briefly for watchdog to unlink daemon.json after process exit
+      const deadline = Date.now() + 1500;
+      let exists = true;
+      while (Date.now() < deadline) {
+        try {
+          await fs.stat(daemonPath);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          exists = false;
+          break;
+        }
+      }
+      expect(exists).toBe(false);
+    } finally {
+      try {
+        process.kill(targetPid, 'SIGKILL');
+      } catch {
+        // already exited
+      }
     }
   });
 });

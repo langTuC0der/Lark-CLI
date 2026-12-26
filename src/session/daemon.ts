@@ -91,7 +91,79 @@ async function readDevToolsPortFile(profileDir: string): Promise<number | null> 
   }
 }
 
-async function launchChromiumDaemon(profileDir: string): Promise<{ pid: number; cdpUrl: string }> {
+/** Returns true when daemon metadata has exceeded its `idleTimeoutMs` window. */
+export function isIdleExpired(meta: DaemonMetadata, nowMs = Date.now()): boolean {
+  const lastUsedMs = Date.parse(meta.lastUsedAt);
+  if (!Number.isFinite(lastUsedMs) || !Number.isFinite(meta.idleTimeoutMs) || meta.idleTimeoutMs <= 0) {
+    return true;
+  }
+  return nowMs - lastUsedMs > meta.idleTimeoutMs;
+}
+
+const IDLE_WATCHDOG_SCRIPT = [
+  "const fs = require('node:fs');",
+  'const targetPid = Number(process.argv[1]);',
+  'const daemonPath = process.argv[2];',
+  'const defaultTimeout = Number(process.argv[3]);',
+  'const startedAt = Date.now();',
+  'const pollMs = Math.min(Math.max(Math.floor(defaultTimeout / 4), 50), 30000);',
+  'let stopping = false;',
+  'const isAlive = (p) => {',
+  '  try { process.kill(p, 0); return true; }',
+  "  catch (e) { return Boolean(e && e.code === 'EPERM'); }",
+  '};',
+  'const timer = setInterval(() => {',
+  '  if (stopping) return;',
+  '  if (!isAlive(targetPid)) { clearInterval(timer); process.exit(0); }',
+  '  let meta = null;',
+  '  try { meta = JSON.parse(fs.readFileSync(daemonPath, "utf8")); }',
+  '  catch {',
+  '    if (Date.now() - startedAt < 10000) return;',
+  '    clearInterval(timer); process.exit(0);',
+  '  }',
+  '  if (!meta || meta.pid !== targetPid) { clearInterval(timer); process.exit(0); }',
+  '  const timeout = typeof meta.idleTimeoutMs === "number" && meta.idleTimeoutMs > 0 ? meta.idleTimeoutMs : defaultTimeout;',
+  '  const lastUsed = Date.parse(meta.lastUsedAt);',
+  '  if (Number.isFinite(lastUsed) && Date.now() - lastUsed > timeout) {',
+  '    stopping = true;',
+  '    clearInterval(timer);',
+  '    try { process.kill(targetPid, "SIGTERM"); } catch {}',
+  '    const killAt = Date.now() + 500;',
+  '    const waitExit = setInterval(() => {',
+  '      if (isAlive(targetPid) && Date.now() < killAt) return;',
+  '      clearInterval(waitExit);',
+  '      if (isAlive(targetPid)) { try { process.kill(targetPid, "SIGKILL"); } catch {} }',
+  '      try {',
+  '        const cur = JSON.parse(fs.readFileSync(daemonPath, "utf8"));',
+  '        if (cur && cur.pid === targetPid) fs.rmSync(daemonPath, { force: true });',
+  '      } catch {}',
+  '      process.exit(0);',
+  '    }, 50);',
+  '  }',
+  '}, pollMs);',
+].join('\n');
+
+/** Spawns a detached watchdog process that terminates an idle Chromium daemon after `idleTimeoutMs`. */
+export function spawnIdleWatchdog(pid: number, daemonPath: string, idleTimeoutMs: number): void {
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    return;
+  }
+  const watchdog = spawn(
+    process.execPath,
+    ['-e', IDLE_WATCHDOG_SCRIPT, String(pid), daemonPath, String(idleTimeoutMs)],
+    {
+      detached: true,
+      stdio: 'ignore',
+    },
+  );
+  watchdog.unref();
+}
+
+async function launchChromiumDaemon(
+  profileDir: string,
+  idleTimeoutMs: number,
+  daemonPath?: string,
+): Promise<{ pid: number; cdpUrl: string }> {
   await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
   await fs.chmod(profileDir, 0o700);
   await fs.rm(path.join(profileDir, 'DevToolsActivePort'), { force: true });
@@ -198,6 +270,9 @@ async function launchChromiumDaemon(profileDir: string): Promise<{ pid: number; 
 
     child.stderr?.destroy();
     child.unref();
+    if (daemonPath) {
+      spawnIdleWatchdog(pid, daemonPath, idleTimeoutMs);
+    }
     return { pid, cdpUrl };
   } catch (err) {
     child.stderr?.destroy();
@@ -207,9 +282,10 @@ async function launchChromiumDaemon(profileDir: string): Promise<{ pid: number; 
 }
 
 /** Creates the default Playwright Chromium detached daemon launcher. */
-export function createDefaultBrowserLauncher(): BrowserLauncher {
+export function createDefaultBrowserLauncher(daemonPath?: string): BrowserLauncher {
   return {
-    launch: (profileDir: string) => launchChromiumDaemon(profileDir),
+    launch: (profileDir: string, idleTimeoutMs: number) =>
+      launchChromiumDaemon(profileDir, idleTimeoutMs, daemonPath),
     isProcessAlive: isProcessAliveDefault,
     isCdpHealthy: isCdpHealthyDefault,
     stop: stopProcessDefault,
@@ -224,7 +300,7 @@ export class DaemonManager {
     private readonly configStore: ConfigStore,
     launcher?: BrowserLauncher,
   ) {
-    this.launcher = launcher ?? createDefaultBrowserLauncher();
+    this.launcher = launcher ?? createDefaultBrowserLauncher(configStore.getPaths().daemonPath);
   }
 
   private async loadMetadata(): Promise<DaemonMetadata | null> {
@@ -269,11 +345,11 @@ export class DaemonManager {
     return this.launcher.isCdpHealthy(meta.cdpUrl);
   }
 
-  /** Returns healthy daemon metadata, self-healing stale state or launching if needed. */
+  /** Returns healthy daemon metadata, self-healing stale or idle-expired state or launching if needed. */
   async ensureRunning(idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS): Promise<DaemonMetadata> {
     const existing = await this.loadMetadata();
     if (existing) {
-      if (await this.isHealthy(existing)) {
+      if (!isIdleExpired(existing) && (await this.isHealthy(existing))) {
         const refreshed: DaemonMetadata = {
           ...existing,
           lastUsedAt: new Date().toISOString(),
@@ -304,10 +380,10 @@ export class DaemonManager {
     return metadata;
   }
 
-  /** Reports whether the daemon is currently alive and responding over CDP. */
+  /** Reports whether the daemon is currently alive, not idle-expired, and responding over CDP. */
   async getStatus(): Promise<{ running: boolean; metadata?: DaemonMetadata }> {
     const existing = await this.loadMetadata();
-    if (!existing) {
+    if (!existing || isIdleExpired(existing)) {
       return { running: false };
     }
     if (!(await this.isHealthy(existing))) {

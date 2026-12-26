@@ -57,10 +57,11 @@ plark base +table-delete --base-token <token> --table-id <tbl> [--dry-run]
 ### Fields
 ```bash
 plark base +field-list --base-token <token> --table-id <tbl>
-plark base +field-create --base-token <token> --table-id <tbl> --data '{"name":"Priority","type":"single_select","options":["High","Low"]}'
+plark base +field-create --base-token <token> --table-id <tbl> --data '{"name":"Priority","type":"single_select","property":{"options":[{"name":"High"},{"name":"Low"}]}}'
 plark base +field-update --base-token <token> --table-id <tbl> --field-id <fld> --data '{"name":"Severity"}'
 plark base +field-delete --base-token <token> --table-id <tbl> --field-id <fld> [--dry-run]
 ```
+For `single_select` / `multi_select` fields on `+field-create` or `+field-update`, pass options under `"property":{"options":[{"name":"..."}]}`.
 
 Common field `type` names (numeric Bitable type codes are also accepted):
 - `text` (1), `number` (2), `single_select` (3), `multi_select` (4), `datetime` / `date` (5), `checkbox` (7)

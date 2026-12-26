@@ -36,6 +36,13 @@ function resolveAppDeps(deps?: Partial<AppDeps>): AppDeps {
   };
 }
 
+function applyExitOverrideRecursively(cmd: Command): void {
+  cmd.exitOverride();
+  for (const sub of cmd.commands) {
+    applyExitOverrideRecursively(sub);
+  }
+}
+
 function emitStructuredError(payload: {
   code: string;
   message: string;
@@ -61,6 +68,7 @@ export function createProgram(deps?: Partial<AppDeps>): Command {
     .name('plark')
     .description('Personal Lark CLI for AI agents over authenticated Lark Web sessions')
     .version(CLI_VERSION)
+    .exitOverride()
     .option('--format <format>', 'Output format (json|markdown|text)', parseOutputFormat, 'json')
     .option('--timeout <ms>', 'Command timeout in milliseconds', parseTimeoutOption);
 
@@ -74,11 +82,27 @@ export function createProgram(deps?: Partial<AppDeps>): Command {
 /** Parses and executes `plark` CLI arguments, emitting structured JSON errors and returning a deterministic exit code. */
 export async function runCli(argv: string[], deps?: Partial<AppDeps>): Promise<number> {
   const program = createProgram(deps);
-  program.exitOverride();
+  applyExitOverrideRecursively(program);
   program.configureOutput({ outputError: () => {} });
 
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    program.hook('preAction', () => {
+      const timeoutMs = (program.opts() as { timeout?: number }).timeout;
+      if (timeoutMs !== undefined && timeoutTimer === undefined) {
+        timeoutTimer = setTimeout(() => {
+          reject(new PlarkError(`Command timed out after ${timeoutMs}ms.`, 'TIMEOUT'));
+        }, timeoutMs);
+      }
+    });
+  });
+
+  const parsePromise = program.parseAsync(argv);
+  // Prevent unhandled rejection if timeoutPromise rejects before parsePromise settles.
+  parsePromise.catch(() => {});
+
   try {
-    await program.parseAsync(argv);
+    await Promise.race([parsePromise, timeoutPromise]);
     return ExitCode.OK;
   } catch (err) {
     if (err instanceof PlarkError) {
@@ -110,5 +134,9 @@ export async function runCli(argv: string[], deps?: Partial<AppDeps>): Promise<n
       message,
     });
     return ExitCode.ERROR;
+  } finally {
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer);
+    }
   }
 }

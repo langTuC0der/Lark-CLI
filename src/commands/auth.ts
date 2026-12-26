@@ -12,7 +12,15 @@ export function registerAuthCommands(program: Command, deps: AppDeps): void {
     .option('--url <tenant-url>', 'Lark tenant or workspace URL to open')
     .option('--timeout <ms>', 'Login timeout in milliseconds')
     .action(async (opts: { url?: string; timeout?: string }, cmd: Command) => {
-      const timeoutMs = parsePositiveMs(opts.timeout, '--timeout');
+      const globalOpts =
+        typeof cmd.optsWithGlobals === 'function'
+          ? (cmd.optsWithGlobals() as { timeout?: string | number })
+          : {};
+      const rawTimeout = opts.timeout ?? globalOpts.timeout;
+      const timeoutMs = parsePositiveMs(
+        rawTimeout !== undefined ? String(rawTimeout) : undefined,
+        '--timeout',
+      );
       const config = await deps.authManager.login({ url: opts.url, timeoutMs });
       const format = resolveCommandFormat(cmd, deps);
       process.stdout.write(formatOutput({ authenticated: true, ...config }, format) + '\n');

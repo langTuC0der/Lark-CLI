@@ -201,4 +201,70 @@ describe('root CLI (createProgram & runCli)', () => {
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     expect(await runCli(['node', 'plark', '--help'], deps)).toBe(ExitCode.OK);
   });
+
+  it('handles subcommand unknown flags, missing subcommand, and subcommand --help without process.exit', async () => {
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    expect(await runCli(['node', 'plark', 'auth', 'status', '--bogus'], deps)).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'USAGE_ERROR',
+        message: "unknown option '--bogus'",
+      },
+    });
+
+    expect(await runCli(['node', 'plark', 'auth'], deps)).toBe(ExitCode.USAGE);
+    expect(stderrWrites.join('')).toContain('Usage: plark auth');
+
+    expect(await runCli(['node', 'plark', 'auth', 'status', '--help'], deps)).toBe(ExitCode.OK);
+    expect(stdoutWrites.join('')).toContain('Usage: plark auth status');
+  });
+
+  it('forwards --timeout 1000 to authManager.login and enforces global --timeout deadline', async () => {
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    const loginSpy = vi.spyOn(deps.authManager, 'login').mockResolvedValueOnce({
+      tenantOrigin: 'https://acme.larksuite.com',
+      userName: 'Alice',
+      updatedAt: '2026-12-26T00:00:00.000Z',
+    });
+
+    const loginCode = await runCli(['node', 'plark', 'auth', 'login', '--timeout', '1000'], deps);
+    expect(loginCode).toBe(ExitCode.OK);
+    expect(loginSpy).toHaveBeenCalledWith({ url: undefined, timeoutMs: 1000 });
+    expect(JSON.parse(stdoutWrites.at(-1)!)).toMatchObject({
+      authenticated: true,
+      tenantOrigin: 'https://acme.larksuite.com',
+    });
+
+    vi.spyOn(deps.authManager, 'status').mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+    const timeoutCode = await runCli(['node', 'plark', '--timeout', '25', 'auth', 'status'], deps);
+    expect(timeoutCode).toBe(ExitCode.ERROR);
+    expect(JSON.parse(stderrWrites.at(-1)!)).toEqual({
+      error: {
+        code: 'TIMEOUT',
+        message: 'Command timed out after 25ms.',
+      },
+    });
+  });
 });

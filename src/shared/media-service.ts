@@ -165,11 +165,33 @@ export class MediaService {
       );
     }
 
-    const mergeRes = await this.api.uploadBinary<UploadMergeBlockResponse>(
-      UPLOAD_MERGE_BLOCK_PATH,
-      { upload_id: uploadId, mount_point: mountPoint },
-      { name: 'file', filePath, contentType: fileMeta.mimeType },
-    );
+    let mergeRes: { data: UploadMergeBlockResponse };
+    if (typeof (this.api as { uploadRawBinary?: unknown }).uploadRawBinary === 'function') {
+      const fileBuf = await fs.readFile(filePath);
+      let s1 = 1;
+      let s2 = 0;
+      for (let i = 0; i < fileBuf.length; i += 1) {
+        s1 = (s1 + fileBuf[i]!) % 65521;
+        s2 = (s2 + s1) % 65521;
+      }
+      const checksum = String(((s2 << 16) | s1) >>> 0);
+      mergeRes = await this.api.uploadRawBinary<UploadMergeBlockResponse>(
+        UPLOAD_MERGE_BLOCK_PATH,
+        { upload_id: uploadId, mount_point: mountPoint },
+        filePath,
+        {
+          'x-seq-list': '0',
+          'x-block-origin-size': String(fileMeta.size),
+          'x-block-list-checksum': checksum,
+        },
+      );
+    } else {
+      mergeRes = await this.api.uploadBinary<UploadMergeBlockResponse>(
+        UPLOAD_MERGE_BLOCK_PATH,
+        { upload_id: uploadId, mount_point: mountPoint },
+        { name: 'file', filePath, contentType: fileMeta.mimeType },
+      );
+    }
 
     const mergeCode = mergeRes.data?.code;
     const hasSeqList = Array.isArray(mergeRes.data?.data?.success_seq_list);

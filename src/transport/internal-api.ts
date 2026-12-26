@@ -400,9 +400,21 @@ export class InternalApiClient {
       if (typeof req.body === 'string') {
         bodyString = req.body;
       } else {
-        bodyString = JSON.stringify(req.body);
-        if (!hasHeaderCaseInsensitive(headers, 'content-type')) {
-          headers['content-type'] = 'application/json';
+        const contentTypeKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        const contentTypeVal = contentTypeKey ? headers[contentTypeKey]?.toLowerCase() : '';
+        if (contentTypeVal?.startsWith('application/x-www-form-urlencoded') && req.body && typeof req.body === 'object') {
+          const params = new URLSearchParams();
+          for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+            if (v !== undefined && v !== null) {
+              params.set(k, String(v));
+            }
+          }
+          bodyString = params.toString();
+        } else {
+          bodyString = JSON.stringify(req.body);
+          if (!contentTypeKey) {
+            headers['content-type'] = 'application/json';
+          }
         }
       }
     }
@@ -471,6 +483,90 @@ export class InternalApiClient {
     };
   }
 
+  /** Uploads a local file as raw `application/octet-stream` using browser context request (zero CORS). */
+  async uploadRawBinary<T = unknown>(
+    reqPath: string,
+    query: Record<string, string | number | boolean | undefined>,
+    filePath: string,
+    extraHeaders?: Record<string, string>,
+  ): Promise<ApiResponse<T>> {
+    const tenantOrigin = await this.requireTenantOrigin();
+
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await fs.readFile(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new UsageError(`Failed to read file "${filePath}": ${msg}`);
+    }
+
+    const url = this.buildUrl(tenantOrigin, reqPath, query);
+    const res = await this.executeWithRetry(tenantOrigin, reqPath, async (page) => {
+      const pwPage = page as unknown as {
+        context?: () => {
+          cookies?: (urls?: string | string[]) => Promise<Array<{ name: string; value: string }>>;
+          request?: {
+            post: (
+              u: string,
+              opts: { headers: Record<string, string>; data: Buffer },
+            ) => Promise<{
+              status: () => number;
+              url: () => string;
+              headers: () => Record<string, string>;
+              text: () => Promise<string>;
+            }>;
+          };
+        };
+      };
+      const ctx = typeof pwPage.context === 'function' ? pwPage.context() : undefined;
+      if (ctx?.request) {
+        let csrfToken = '';
+        if (typeof ctx.cookies === 'function') {
+          const cookies = await ctx.cookies(tenantOrigin).catch(() => []);
+          const csrf = cookies.find((c) => c.name === '_csrf_token');
+          if (csrf?.value) csrfToken = csrf.value;
+        }
+        const headers: Record<string, string> = {
+          'content-type': 'application/octet-stream',
+          ...(csrfToken ? { 'x-csrftoken': csrfToken } : {}),
+          ...(extraHeaders ?? {}),
+        };
+        const r = await ctx.request.post(url, { headers, data: fileBuffer });
+        const respHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(r.headers())) {
+          if (k.toLowerCase() !== 'set-cookie') {
+            respHeaders[k.toLowerCase()] = v;
+          }
+        }
+        return {
+          status: r.status(),
+          url: r.url() || url,
+          headers: respHeaders,
+          bodyText: await r.text(),
+        };
+      }
+      return page.evaluate(evaluateUploadInPage, {
+        url,
+        formFields: Object.fromEntries(
+          Object.entries(query)
+            .filter(([, v]) => v !== undefined)
+            .map(([k, v]) => [k, String(v)]),
+        ),
+        fieldName: 'file',
+        fileName: path.basename(filePath),
+        contentType: 'application/octet-stream',
+        fileBase64: fileBuffer.toString('base64'),
+      });
+    });
+
+    const data = parseJsonOrText(res.bodyText ?? '', res.headers['content-type']) as T;
+    return {
+      status: res.status,
+      data,
+      headers: res.headers,
+    };
+  }
+
   /** Downloads a binary resource through the authenticated browser context and writes it to `outPath`. */
   async downloadBinary(
     urlOrPath: string,
@@ -479,9 +575,38 @@ export class InternalApiClient {
     const tenantOrigin = await this.requireTenantOrigin();
     const url = this.buildUrl(tenantOrigin, urlOrPath);
 
-    const res = await this.executeWithRetry(tenantOrigin, urlOrPath, (page) =>
-      page.evaluate(evaluateDownloadInPage, { url }),
-    );
+    const res = await this.executeWithRetry(tenantOrigin, urlOrPath, async (page) => {
+      const pwPage = page as unknown as {
+        context?: () => {
+          request?: {
+            get: (u: string, opts?: { headers?: Record<string, string> }) => Promise<{
+              status: () => number;
+              url: () => string;
+              headers: () => Record<string, string>;
+              body: () => Promise<Buffer>;
+            }>;
+          };
+        };
+      };
+      const ctx = typeof pwPage.context === 'function' ? pwPage.context() : undefined;
+      if (ctx?.request) {
+        const r = await ctx.request.get(url, { headers: { referer: `${tenantOrigin}/` } });
+        const respHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(r.headers())) {
+          if (k.toLowerCase() !== 'set-cookie') {
+            respHeaders[k.toLowerCase()] = v;
+          }
+        }
+        const buf = r.status() >= 200 && r.status() < 300 ? await r.body() : Buffer.alloc(0);
+        return {
+          status: r.status(),
+          url: r.url() || url,
+          headers: respHeaders,
+          bodyBase64: buf.toString('base64'),
+        };
+      }
+      return page.evaluate(evaluateDownloadInPage, { url });
+    });
 
     const buffer = Buffer.from(res.bodyBase64 ?? '', 'base64');
     await fs.mkdir(path.dirname(outPath), { recursive: true });

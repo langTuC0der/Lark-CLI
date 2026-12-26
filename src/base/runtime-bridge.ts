@@ -21,6 +21,34 @@ export interface BitableRuntimeBridge {
     tableId: string;
     recordIds: string[];
   }): Promise<string[]>;
+  createTable?(params: { baseToken: string; name: string }): Promise<{ tableId?: string }>;
+  updateTable?(params: { baseToken: string; tableId: string; name: string }): Promise<void>;
+  deleteTable?(params: { baseToken: string; tableId: string }): Promise<void>;
+  createField?(params: {
+    baseToken: string;
+    tableId: string;
+    data: Record<string, unknown>;
+  }): Promise<{ fieldId?: string }>;
+  updateField?(params: {
+    baseToken: string;
+    tableId: string;
+    fieldId: string;
+    data: Record<string, unknown>;
+  }): Promise<void>;
+  deleteField?(params: { baseToken: string; tableId: string; fieldId: string }): Promise<void>;
+  createView?(params: {
+    baseToken: string;
+    tableId: string;
+    name: string;
+    type: number;
+  }): Promise<{ viewId?: string }>;
+  updateView?(params: {
+    baseToken: string;
+    tableId: string;
+    viewId: string;
+    data: Record<string, unknown>;
+  }): Promise<void>;
+  deleteView?(params: { baseToken: string; tableId: string; viewId: string }): Promise<void>;
 }
 
 /**
@@ -53,11 +81,15 @@ export function toRuntimeCellMap(
  * Polls from Node until Lark Bitable's `activeModuleStore.operate` is mounted on the page,
  * tolerating client-side `/base/` → `/wiki/` redirects that destroy an earlier execution context.
  */
-async function waitForBitableStore(page: PageLike, tableId: string, timeoutMs = 30_000): Promise<void> {
+async function waitForBitableStore(
+  page: PageLike,
+  tableId?: string,
+  timeoutMs = 30_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const ready = await page.evaluate((tid: string) => {
+      const ready = await page.evaluate((tid: string | null) => {
         const roots = [
           document.getElementById('root'),
           document.getElementById('app'),
@@ -65,7 +97,9 @@ async function waitForBitableStore(page: PageLike, tableId: string, timeoutMs = 
         ].filter((el): el is Element => Boolean(el));
         const candidates: Element[] = [...roots, ...Array.from(document.querySelectorAll('body > div'))];
         for (const el of candidates) {
-          const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'));
+          const fk = Object.keys(el).find(
+            (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'),
+          );
           if (!fk) continue;
           const seen = new Set<unknown>();
           const stack: unknown[] = [(el as unknown as Record<string, unknown>)[fk]];
@@ -78,20 +112,25 @@ async function waitForBitableStore(page: PageLike, tableId: string, timeoutMs = 
             const props = cur.memoizedProps as Record<string, unknown> | undefined;
             const pv = props?.value as Record<string, unknown> | undefined;
             const ams = pv?.activeModuleStore as any;
-            const tbl = ams?.base?.getTable?.(tid);
-            if (ams?.operate && tbl && tbl.getActiveViewId?.()) {
-              (globalThis as unknown as Record<string, unknown>).__plarkBitableStore = ams;
-              return true;
+            if (ams?.operate && ams?.base) {
+              if (!tid) {
+                (globalThis as unknown as Record<string, unknown>).__plarkBitableStore = ams;
+                return true;
+              }
+              const tbl = ams.base.getTable?.(tid);
+              if (tbl && tbl.getActiveViewId?.()) {
+                (globalThis as unknown as Record<string, unknown>).__plarkBitableStore = ams;
+                return true;
+              }
             }
             if (cur.child) stack.push(cur.child);
             if (cur.sibling) stack.push(cur.sibling);
           }
         }
         return false;
-      }, tableId);
+      }, tableId ?? null);
       if (ready) {
-        // Give Frontier WebSocket a brief moment to finish handshake after React mount.
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 1200));
         return;
       }
     } catch {
@@ -113,8 +152,9 @@ async function waitForBitableStore(page: PageLike, tableId: string, timeoutMs = 
 export class PlaywrightBitableRuntimeBridge implements BitableRuntimeBridge {
   constructor(private readonly uiFallback: UiFallbackRunner) {}
 
-  private buildBaseUrl(baseToken: string, tableId: string): string {
-    return `/base/${encodeURIComponent(baseToken)}?table=${encodeURIComponent(tableId)}`;
+  private buildBaseUrl(baseToken: string, tableId?: string): string {
+    const base = `/base/${encodeURIComponent(baseToken)}`;
+    return tableId ? `${base}?table=${encodeURIComponent(tableId)}` : base;
   }
 
   async createRecords(params: {
@@ -129,7 +169,10 @@ export class PlaywrightBitableRuntimeBridge implements BitableRuntimeBridge {
     return this.uiFallback.withPage(url, async (page) => {
       await waitForBitableStore(page, params.tableId);
       const outcome = await page.evaluate(
-        async (arg: { tableId: string; cellMaps: Array<Record<string, { type: number; value: unknown }>> }) => {
+        async (arg: {
+          tableId: string;
+          cellMaps: Array<Record<string, { type: number; value: unknown }>>;
+        }) => {
           const ams = (globalThis as any).__plarkBitableStore;
           if (!ams?.operate) return { ok: false, error: 'Bitable store unavailable.' };
           const op = ams.operate;
@@ -142,7 +185,9 @@ export class PlaywrightBitableRuntimeBridge implements BitableRuntimeBridge {
           });
           const newIds: string[] = Array.isArray(addRes?.data)
             ? addRes.data
-                .map((x: unknown) => (x && typeof x === 'object' ? (x as { recordId?: string }).recordId : undefined))
+                .map((x: unknown) =>
+                  x && typeof x === 'object' ? (x as { recordId?: string }).recordId : undefined,
+                )
                 .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
             : Array.isArray(addRes?.data?.recordIds)
               ? addRes.data.recordIds
@@ -263,6 +308,246 @@ export class PlaywrightBitableRuntimeBridge implements BitableRuntimeBridge {
         );
       }
       return params.recordIds;
+    });
+  }
+
+  async createTable(params: { baseToken: string; name: string }): Promise<{ tableId?: string }> {
+    const url = this.buildBaseUrl(params.baseToken);
+    return this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page);
+      const outcome = await page.evaluate(async (name: string) => {
+        const ams = (globalThis as any).__plarkBitableStore;
+        const res = await ams.operate.baseOperate.addTable({ name });
+        if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+        await new Promise((r) => setTimeout(r, 800));
+        return { ok: true, tableId: res?.data?.tableId ?? res?.data?.blockId };
+      }, params.name);
+      if (!outcome.ok) {
+        throw new PlarkError(`addTable failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+      return outcome.tableId ? { tableId: outcome.tableId } : {};
+    });
+  }
+
+  async updateTable(params: { baseToken: string; tableId: string; name: string }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; name: string }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.baseOperate.setBlock({
+            blockId: arg.tableId,
+            name: arg.name,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true };
+        },
+        { tableId: params.tableId, name: params.name },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`setBlock failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+    });
+  }
+
+  async deleteTable(params: { baseToken: string; tableId: string }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page);
+      const outcome = await page.evaluate(async (tableId: string) => {
+        const ams = (globalThis as any).__plarkBitableStore;
+        const res = await ams.operate.baseOperate.delBlock({ blockId: tableId });
+        if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+        await new Promise((r) => setTimeout(r, 800));
+        return { ok: true };
+      }, params.tableId);
+      if (!outcome.ok) {
+        throw new PlarkError(`delBlock failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+    });
+  }
+
+  async createField(params: {
+    baseToken: string;
+    tableId: string;
+    data: Record<string, unknown>;
+  }): Promise<{ fieldId?: string }> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    return this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; data: Record<string, unknown> }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const tbl = ams.base.getTable(arg.tableId);
+          const viewId = tbl?.getActiveViewId?.();
+          const res = await ams.operate.tableOperate.addField({
+            tableId: arg.tableId,
+            viewId,
+            data: arg.data,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          const fieldId = res?.data?.fieldId;
+          // If Select options were provided, apply them via setField so Lark persists option list.
+          if (fieldId && arg.data.property && typeof arg.data.property === 'object') {
+            await ams.operate.tableOperate.setField({
+              tableId: arg.tableId,
+              fieldId,
+              data: arg.data,
+            });
+          }
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true, fieldId };
+        },
+        { tableId: params.tableId, data: params.data },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`addField failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+      return outcome.fieldId ? { fieldId: outcome.fieldId } : {};
+    });
+  }
+
+  async updateField(params: {
+    baseToken: string;
+    tableId: string;
+    fieldId: string;
+    data: Record<string, unknown>;
+  }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; fieldId: string; data: Record<string, unknown> }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.tableOperate.setField({
+            tableId: arg.tableId,
+            fieldId: arg.fieldId,
+            data: arg.data,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true };
+        },
+        { tableId: params.tableId, fieldId: params.fieldId, data: params.data },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`setField failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+    });
+  }
+
+  async deleteField(params: {
+    baseToken: string;
+    tableId: string;
+    fieldId: string;
+  }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; fieldId: string }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.tableOperate.delField({
+            tableId: arg.tableId,
+            fieldId: arg.fieldId,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true };
+        },
+        { tableId: params.tableId, fieldId: params.fieldId },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`delField failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+    });
+  }
+
+  async createView(params: {
+    baseToken: string;
+    tableId: string;
+    name: string;
+    type: number;
+  }): Promise<{ viewId?: string }> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    return this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; name: string; type: number }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.tableOperate.addView({
+            tableId: arg.tableId,
+            name: arg.name,
+            type: arg.type,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true, viewId: res?.data?.viewId };
+        },
+        { tableId: params.tableId, name: params.name, type: params.type },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`addView failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+      return outcome.viewId ? { viewId: outcome.viewId } : {};
+    });
+  }
+
+  async updateView(params: {
+    baseToken: string;
+    tableId: string;
+    viewId: string;
+    data: Record<string, unknown>;
+  }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; viewId: string; data: Record<string, unknown> }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.tableOperate.setView({
+            tableId: arg.tableId,
+            viewId: arg.viewId,
+            data: arg.data,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true };
+        },
+        { tableId: params.tableId, viewId: params.viewId, data: params.data },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`setView failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
+    });
+  }
+
+  async deleteView(params: {
+    baseToken: string;
+    tableId: string;
+    viewId: string;
+  }): Promise<void> {
+    const url = this.buildBaseUrl(params.baseToken, params.tableId);
+    await this.uiFallback.withPage(url, async (page) => {
+      await waitForBitableStore(page, params.tableId);
+      const outcome = await page.evaluate(
+        async (arg: { tableId: string; viewId: string }) => {
+          const ams = (globalThis as any).__plarkBitableStore;
+          const res = await ams.operate.tableOperate.delView({
+            tableId: arg.tableId,
+            viewId: arg.viewId,
+          });
+          if (res?.failInfo) return { ok: false, error: JSON.stringify(res.failInfo) };
+          await new Promise((r) => setTimeout(r, 800));
+          return { ok: true };
+        },
+        { tableId: params.tableId, viewId: params.viewId },
+      );
+      if (!outcome.ok) {
+        throw new PlarkError(`delView failed: ${outcome.error}`, 'BITABLE_RUNTIME_ERROR');
+      }
     });
   }
 }

@@ -93,3 +93,11 @@ plark docs +export --doc "https://acme.larksuite.com/wiki/wikXXX" --format md --
 - `2`: Usage or validation error (`UsageError`)
 - `3`: Session missing or expired (`AUTH_EXPIRED`) — run `plark auth login`
 - `4`: Document or resource not found (`NOT_FOUND`)
+
+---
+
+## Agent Speed & Optimization Playbook (Live-Benchmarked)
+
+- **Fast HTTP paths (~0.5–1.1s):** `+fetch` (default Markdown), `+meta`, `+search`, `+comment-list`, `+comment-create`, `+comment-reply`, `+comment-resolve` all run directly over internal HTTP APIs in under 1 second on a warm daemon.
+- **Markdown-native creation & updates:** Pass clean Markdown via `--content` or `--file`; `+create` and `+update` fall back to pasting Markdown directly into Lark Docx's editor so headings, lists, code blocks, and GFM tables render natively without hand-crafting OT JSON.
+- **Always check `--dry-run` before `+update --mode replace` or `+delete`.**

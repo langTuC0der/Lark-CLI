@@ -137,3 +137,12 @@ plark base +attachment-download --base-token <token> --table-id <tbl> --record-i
 - `2`: Usage or validation error (`UsageError`)
 - `3`: Session missing or expired (`AUTH_EXPIRED`) — run `plark auth login`
 - `4`: Resource not found or no permission (`NOT_FOUND`)
+
+---
+
+## Agent Speed & Optimization Playbook (Live-Benchmarked)
+
+- **Keep the warm daemon running across multi-step tasks:** Reads (`+app-get`, `+table-list`, `+field-list`, `+record-list`, `+record-search`) run in **~0.5–0.9s** over HTTP `clientvars`/`records` once the daemon is warm. Do not call `plark daemon stop` between commands; it auto-shuts down after 15 minutes idle.
+- **Prefer batch over loops:** Single-record writes (`+record-create/update/delete`) open Lark's in-page Bitable runtime (~4.5–5.5s per call). Writing **100 records with `+record-batch-create`** takes the **same ~5s total** (~50ms/row) instead of 500s!
+- **Pass `--url <wiki-or-base-url>` directly:** `plark` resolves `/wiki/<token>` and extracts `?table=` / `?view=` automatically in one step.
+- **Attachments:** Upload once with `plark base +attachment-upload --base-token <t> --file <path>` (~1.3s via raw `merge_block` + Adler-32), then attach the returned `fileToken` in `+record-create` / `+record-update`.

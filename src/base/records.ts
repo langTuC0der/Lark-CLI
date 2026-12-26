@@ -1012,6 +1012,52 @@ export class BaseRecordService {
       };
     }
 
+    if (this.runtimeBridge) {
+      const fieldDefs = await this.schemaCache.getFields(cleanBase, cleanTable);
+      const chunks = chunkArray(prepared, BITABLE_BATCH_CHUNK_SIZE);
+      const succeeded: BatchSuccessItem[] = [];
+      const failed: BatchFailedItem[] = [];
+      let offset = 0;
+      for (const chunk of chunks) {
+        try {
+          const created = await this.runtimeBridge.createRecords({
+            baseToken: cleanBase,
+            tableId: cleanTable,
+            records: chunk.map((c) => c.internalFields),
+            fields: fieldDefs,
+          });
+          for (let i = 0; i < chunk.length; i += 1) {
+            succeeded.push({
+              index: offset + i,
+              ...(created[i]?.recordId ? { recordId: created[i]!.recordId } : {}),
+              fields: chunk[i]!.publicFields,
+            });
+          }
+        } catch (err) {
+          if (err instanceof AuthExpiredError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          const code = err instanceof PlarkError ? err.code : undefined;
+          for (let i = 0; i < chunk.length; i += 1) {
+            failed.push({
+              index: offset + i,
+              fields: chunk[i]!.publicFields,
+              error: message,
+              ...(code !== undefined ? { code } : {}),
+            });
+          }
+        }
+        offset += chunk.length;
+      }
+      return {
+        action: 'batch_create',
+        total: prepared.length,
+        chunks: chunks.length,
+        succeeded,
+        failed,
+        partialFailure: failed.length > 0,
+      };
+    }
+
     return this.executeChunkedBatch({
       baseToken: cleanBase,
       action: 'batch_create',
@@ -1061,6 +1107,53 @@ export class BaseRecordService {
       };
     }
 
+    if (this.runtimeBridge) {
+      const fieldDefs = await this.schemaCache.getFields(cleanBase, cleanTable);
+      const chunks = chunkArray(prepared, BITABLE_BATCH_CHUNK_SIZE);
+      const succeeded: BatchSuccessItem[] = [];
+      const failed: BatchFailedItem[] = [];
+      let offset = 0;
+      for (const chunk of chunks) {
+        try {
+          await this.runtimeBridge.updateRecords({
+            baseToken: cleanBase,
+            tableId: cleanTable,
+            records: chunk.map((c) => ({ recordId: c.recordId, fields: c.internalFields })),
+            fields: fieldDefs,
+          });
+          for (let i = 0; i < chunk.length; i += 1) {
+            succeeded.push({
+              index: offset + i,
+              recordId: chunk[i]!.recordId,
+              fields: chunk[i]!.publicFields,
+            });
+          }
+        } catch (err) {
+          if (err instanceof AuthExpiredError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          const code = err instanceof PlarkError ? err.code : undefined;
+          for (let i = 0; i < chunk.length; i += 1) {
+            failed.push({
+              index: offset + i,
+              recordId: chunk[i]!.recordId,
+              fields: chunk[i]!.publicFields,
+              error: message,
+              ...(code !== undefined ? { code } : {}),
+            });
+          }
+        }
+        offset += chunk.length;
+      }
+      return {
+        action: 'batch_update',
+        total: prepared.length,
+        chunks: chunks.length,
+        succeeded,
+        failed,
+        partialFailure: failed.length > 0,
+      };
+    }
+
     return this.executeChunkedBatch({
       baseToken: cleanBase,
       action: 'batch_update',
@@ -1101,6 +1194,46 @@ export class BaseRecordService {
         count: cleanIds.length,
         chunks: Math.ceil(cleanIds.length / BITABLE_BATCH_CHUNK_SIZE),
         preview: cleanIds.slice(0, 10).map((recordId) => ({ recordId })),
+      };
+    }
+
+    if (this.runtimeBridge) {
+      const chunks = chunkArray(cleanIds, BITABLE_BATCH_CHUNK_SIZE);
+      const succeeded: BatchSuccessItem[] = [];
+      const failed: BatchFailedItem[] = [];
+      let offset = 0;
+      for (const chunk of chunks) {
+        try {
+          await this.runtimeBridge.deleteRecords({
+            baseToken: cleanBase,
+            tableId: cleanTable,
+            recordIds: chunk,
+          });
+          for (let i = 0; i < chunk.length; i += 1) {
+            succeeded.push({ index: offset + i, recordId: chunk[i]! });
+          }
+        } catch (err) {
+          if (err instanceof AuthExpiredError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          const code = err instanceof PlarkError ? err.code : undefined;
+          for (let i = 0; i < chunk.length; i += 1) {
+            failed.push({
+              index: offset + i,
+              recordId: chunk[i]!,
+              error: message,
+              ...(code !== undefined ? { code } : {}),
+            });
+          }
+        }
+        offset += chunk.length;
+      }
+      return {
+        action: 'batch_delete',
+        total: cleanIds.length,
+        chunks: chunks.length,
+        succeeded,
+        failed,
+        partialFailure: failed.length > 0,
       };
     }
 

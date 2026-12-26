@@ -19,6 +19,7 @@ import {
   type BitableChangesetPayload,
 } from './endpoints.js';
 import { BaseSchemaCache, BitableFieldType, decodeBitableBlob, type BaseFieldDef } from './schema-cache.js';
+import type { BitableRuntimeBridge } from './runtime-bridge.js';
 
 export type BaseViewTypeName = 'grid' | 'kanban' | 'gallery' | 'gantt' | 'form' | 'calendar';
 
@@ -357,6 +358,7 @@ export class BaseAdapter {
   constructor(
     private readonly api: InternalApiClient,
     schemaCache?: BaseSchemaCache,
+    private readonly runtimeBridge?: BitableRuntimeBridge,
   ) {
     this.schemaCache = schemaCache ?? new BaseSchemaCache(api);
   }
@@ -507,6 +509,15 @@ export class BaseAdapter {
     const cleanBase = requireNonEmpty(baseToken, 'baseToken');
     const name = requireNonEmpty(opts.name, 'Table name');
     const normalizedFields = opts.fields?.map((f) => normalizeFieldSpec(f, true));
+    if (this.runtimeBridge?.createTable) {
+      const created = await this.runtimeBridge.createTable({ baseToken: cleanBase, name });
+      return {
+        action: 'create_table',
+        baseToken: cleanBase,
+        name,
+        ...(created.tableId !== undefined ? { tableId: created.tableId } : {}),
+      };
+    }
     const { base } = await this.fetchClientVars(cleanBase);
     const data = await this.submitChangeset(
       cleanBase,
@@ -539,6 +550,10 @@ export class BaseAdapter {
         tableId: cleanTable,
       });
     }
+    if (this.runtimeBridge?.updateTable) {
+      await this.runtimeBridge.updateTable({ baseToken: cleanBase, tableId: cleanTable, name });
+      return { action: 'update_table', baseToken: cleanBase, tableId: cleanTable, name };
+    }
     const data = await this.submitChangeset(
       cleanBase,
       buildUpdateTableChangeset({ tableId: cleanTable, name, baseRev: base.rev }),
@@ -567,6 +582,11 @@ export class BaseAdapter {
         action: 'delete_table',
         target: { baseToken: cleanBase, tableId: cleanTable },
       };
+    }
+    if (this.runtimeBridge?.deleteTable) {
+      await this.runtimeBridge.deleteTable({ baseToken: cleanBase, tableId: cleanTable });
+      await this.invalidateSchemaCache(cleanBase, cleanTable);
+      return { action: 'delete_table', baseToken: cleanBase, tableId: cleanTable, deleted: true };
     }
     const data = await this.submitChangeset(
       cleanBase,
@@ -597,6 +617,22 @@ export class BaseAdapter {
     const cleanBase = requireNonEmpty(baseToken, 'baseToken');
     const cleanTable = requireNonEmpty(tableId, 'tableId');
     const field = normalizeFieldSpec(spec, true);
+    if (this.runtimeBridge?.createField) {
+      const created = await this.runtimeBridge.createField({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        data: field,
+      });
+      await this.invalidateSchemaCache(cleanBase, cleanTable);
+      return {
+        action: 'create_field',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        fieldName: field.name,
+        type: field.type,
+        ...(created.fieldId !== undefined ? { fieldId: created.fieldId } : {}),
+      };
+    }
     const data = await this.submitChangeset(
       cleanBase,
       buildCreateFieldChangeset({ tableId: cleanTable, field }),
@@ -625,6 +661,22 @@ export class BaseAdapter {
     const cleanTable = requireNonEmpty(tableId, 'tableId');
     const cleanField = requireNonEmpty(fieldId, 'fieldId');
     const field = normalizeFieldSpec(spec, false);
+    if (this.runtimeBridge?.updateField) {
+      await this.runtimeBridge.updateField({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        fieldId: cleanField,
+        data: field,
+      });
+      await this.invalidateSchemaCache(cleanBase, cleanTable);
+      return {
+        action: 'update_field',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        fieldId: cleanField,
+        ...(field.name !== undefined ? { fieldName: field.name } : {}),
+      };
+    }
     const data = await this.submitChangeset(
       cleanBase,
       buildUpdateFieldChangeset({ tableId: cleanTable, fieldId: cleanField, field }),
@@ -785,6 +837,23 @@ export class BaseAdapter {
     const cleanTable = requireNonEmpty(tableId, 'tableId');
     const name = requireNonEmpty(opts.name, 'View name');
     const { type, typeCode } = normalizeViewType(opts.type);
+    if (this.runtimeBridge?.createView) {
+      const created = await this.runtimeBridge.createView({
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        name,
+        type: typeCode,
+      });
+      return {
+        action: 'create_view',
+        baseToken: cleanBase,
+        tableId: cleanTable,
+        name,
+        type,
+        typeCode,
+        ...(created.viewId !== undefined ? { viewId: created.viewId } : {}),
+      };
+    }
     const data = await this.submitChangeset(
       cleanBase,
       buildCreateViewChangeset({ tableId: cleanTable, name, type: typeCode }),

@@ -43,15 +43,11 @@ function resolveAppDeps(deps?: Partial<AppDeps>): AppDeps {
   const schemaCache = deps?.schemaCache ?? new BaseSchemaCache(apiClient);
   const mediaService = deps?.mediaService ?? new MediaService(apiClient);
   const uiFallback = deps?.uiFallback ?? new UiFallbackRunner(daemonManager, configStore);
-  const baseAdapter = deps?.baseAdapter ?? new BaseAdapter(apiClient, schemaCache);
+  const bitableRuntimeBridge = new PlaywrightBitableRuntimeBridge(uiFallback);
+  const baseAdapter = deps?.baseAdapter ?? new BaseAdapter(apiClient, schemaCache, bitableRuntimeBridge);
   const baseRecordService =
     deps?.baseRecordService ??
-    new BaseRecordService(
-      apiClient,
-      schemaCache,
-      mediaService,
-      new PlaywrightBitableRuntimeBridge(uiFallback),
-    );
+    new BaseRecordService(apiClient, schemaCache, mediaService, bitableRuntimeBridge);
   const docsAdapter = deps?.docsAdapter ?? new DocsAdapter(apiClient, mediaService, uiFallback);
 
   return {

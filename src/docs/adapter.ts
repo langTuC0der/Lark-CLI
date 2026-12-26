@@ -282,6 +282,56 @@ export class DocsAdapter {
     const result = await this.uiFallback.withPage(
       `/docx/${encodeURIComponent(docToken)}`,
       async (page: PageLike) => {
+        const isLivePlaywrightPage = typeof (page as unknown as { keyboard?: unknown }).keyboard === 'object';
+        if (isLivePlaywrightPage) {
+          // Wait redirect-tolerantly for Lark Docx editor to mount.
+          const deadline = Date.now() + 20_000;
+          let found = false;
+          while (Date.now() < deadline && !found) {
+            try {
+              found = await page.evaluate(() => {
+                const el = document.querySelector('[contenteditable="true"], .docx-editor-container, [data-zone-id]');
+                return Boolean(el);
+              });
+            } catch {
+              // Redirect in progress (/docx/ -> /wiki/); retry.
+            }
+            if (!found) await new Promise((r) => setTimeout(r, 350));
+          }
+          if (found && (mode === 'append' || mode === 'replace')) {
+            await new Promise((r) => setTimeout(r, 1200));
+            const pasted = await page.evaluate(
+              (payload: { mode: string; content: string }) => {
+                const editable = document.querySelector(
+                  '[contenteditable="true"]',
+                ) as HTMLElement | null;
+                if (!editable) return { applied: false, reason: 'No contenteditable element after wait.' };
+                editable.focus();
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(editable);
+                if (payload.mode === 'append') {
+                  range.collapse(false);
+                }
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+                const dt = new DataTransfer();
+                dt.setData('text/plain', payload.content);
+                const ev = new ClipboardEvent('paste', {
+                  clipboardData: dt,
+                  bubbles: true,
+                  cancelable: true,
+                });
+                editable.dispatchEvent(ev);
+                return { applied: true, length: payload.content.length };
+              },
+              { mode, content },
+            );
+            await new Promise((r) => setTimeout(r, 1200));
+            return pasted;
+          }
+        }
+
         return page.evaluate(
           (payload) => {
             const g = globalThis as {
@@ -707,6 +757,7 @@ export class DocsAdapter {
     const res = await this.api.request<DocsEnvelope<Record<string, unknown>>>({
       method: 'POST',
       path: DocsEndpoints.commentAdd(),
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: buildCommentAddPayload(docToken, cleanContent, blockId?.trim() || undefined),
     });
     return assertDocsOk(res.data, `Create comment on "${docToken}"`);
@@ -724,6 +775,7 @@ export class DocsAdapter {
     const res = await this.api.request<DocsEnvelope<Record<string, unknown>>>({
       method: 'POST',
       path: DocsEndpoints.commentReply(),
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: buildCommentReplyPayload(docToken, cleanCommentId, cleanContent),
     });
     return assertDocsOk(res.data, `Reply to comment "${cleanCommentId}"`);
@@ -736,6 +788,7 @@ export class DocsAdapter {
     const res = await this.api.request<DocsEnvelope<Record<string, unknown>>>({
       method: 'POST',
       path: DocsEndpoints.commentUpdate(),
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: buildCommentResolvePayload(docToken, cleanCommentId),
     });
     return assertDocsOk(res.data, `Resolve comment "${cleanCommentId}"`);

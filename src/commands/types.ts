@@ -32,6 +32,10 @@ export function resolveCommandFormat(cmd: Command, deps: AppDeps): OutputFormat 
   if (deps.getFormat) {
     return deps.getFormat(cmd);
   }
+  const localFormat = cmd.opts().format as OutputFormat | undefined;
+  if (localFormat !== undefined) {
+    return localFormat;
+  }
   const opts = typeof cmd.optsWithGlobals === 'function' ? cmd.optsWithGlobals() : cmd.opts();
   return (opts.format as OutputFormat | undefined) ?? 'json';
 }

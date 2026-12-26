@@ -12,8 +12,12 @@ import {
   PlarkError,
   UsageError,
 } from '../src/core/errors.js';
+import type { BaseAdapter } from '../src/base/adapter.js';
+import type { BaseRecordService } from '../src/base/records.js';
+import type { DocsAdapter } from '../src/docs/adapter.js';
 import { AuthManager } from '../src/session/auth.js';
 import { DaemonManager, type BrowserLauncher } from '../src/session/daemon.js';
+import type { InternalApiClient } from '../src/transport/internal-api.js';
 
 function makeMockLauncher(): BrowserLauncher {
   return {
@@ -266,5 +270,179 @@ describe('root CLI (createProgram & runCli)', () => {
         message: 'Command timed out after 25ms.',
       },
     });
+  });
+
+  it('registers base and docs subcommand trees on the root program', () => {
+    const program = createProgram(deps);
+    const commandNames = program.commands.map((c) => c.name());
+    expect(commandNames).toEqual(expect.arrayContaining(['auth', 'daemon', 'debug', 'base', 'docs']));
+
+    const baseCmd = program.commands.find((c) => c.name() === 'base');
+    expect(baseCmd?.commands.map((c) => c.name())).toEqual(
+      expect.arrayContaining([
+        '+app-get',
+        '+app-create',
+        '+app-copy',
+        '+table-list',
+        '+field-list',
+        '+view-list',
+        '+form-list',
+        '+role-list',
+        '+record-list',
+        '+record-search',
+        '+record-batch-create',
+        '+attachment-upload',
+        '+attachment-download',
+      ]),
+    );
+
+    const docsCmd = program.commands.find((c) => c.name() === 'docs');
+    expect(docsCmd?.commands.map((c) => c.name())).toEqual(
+      expect.arrayContaining([
+        '+fetch',
+        '+meta',
+        '+search',
+        '+create',
+        '+update',
+        '+delete',
+        '+comment-list',
+        '+comment-create',
+        '+comment-reply',
+        '+comment-resolve',
+        '+media-upload',
+        '+media-download',
+        '+export',
+      ]),
+    );
+  });
+
+  it('routes docs +fetch --format blocks and +export --format pdf without root --format rejection while keeping trailing --format text on auth status', async () => {
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    const docsAdapter = {
+      fetch: vi.fn(async () => ({
+        docToken: 'doxcn1',
+        format: 'blocks',
+        blocks: [{ id: 'blk1', type: 'text' }],
+      })),
+      exportDoc: vi.fn(async () => ({
+        docToken: 'doxcn1',
+        format: 'pdf',
+        path: '/tmp/a.pdf',
+      })),
+    } as unknown as DocsAdapter;
+
+    const testDeps: AppDeps = { ...deps, docsAdapter };
+
+    const fetchCode = await runCli(
+      ['node', 'plark', 'docs', '+fetch', '--doc', 'doxcn1', '--format', 'blocks'],
+      testDeps,
+    );
+    expect(fetchCode).toBe(ExitCode.OK);
+    expect(stderrWrites).toEqual([]);
+    expect(docsAdapter.fetch).toHaveBeenCalledWith('doxcn1', {
+      format: 'blocks',
+      downloadMediaDir: undefined,
+    });
+    expect(JSON.parse(stdoutWrites.at(-1)!)).toMatchObject({
+      docToken: 'doxcn1',
+      format: 'blocks',
+    });
+
+    const rootFmtFetchCode = await runCli(
+      ['node', 'plark', '--format', 'text', 'docs', '+fetch', '--doc', 'doxcn1', '--format', 'blocks'],
+      testDeps,
+    );
+    expect(rootFmtFetchCode).toBe(ExitCode.OK);
+    expect(stdoutWrites.at(-1)!).toContain('docToken: doxcn1');
+
+    const exportCode = await runCli(
+      ['node', 'plark', 'docs', '+export', '--doc', 'doxcn1', '--format', 'pdf', '--out', '/tmp/a.pdf'],
+      testDeps,
+    );
+    expect(exportCode).toBe(ExitCode.OK);
+    expect(docsAdapter.exportDoc).toHaveBeenCalledWith('doxcn1', 'pdf', '/tmp/a.pdf');
+
+    const authTextCode = await runCli(['node', 'plark', 'auth', 'status', '--format', 'text'], testDeps);
+    expect(authTextCode).toBe(ExitCode.OK);
+    expect(stdoutWrites.at(-1)!).toContain('authenticated: false');
+
+    const badSubFormatCode = await runCli(
+      ['node', 'plark', 'auth', 'status', '--format', 'yaml'],
+      testDeps,
+    );
+    expect(badSubFormatCode).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!).error.code).toBe('USAGE_ERROR');
+  });
+
+  it('wires base commands, shares injected apiClient across base & docs, and enforces exitOverride on base/docs trees', async () => {
+    const stdoutWrites: string[] = [];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutWrites.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    const baseAdapter = {
+      getApp: vi.fn(async (baseToken: string) => ({ baseToken, name: 'Demo Base' })),
+    } as unknown as BaseAdapter;
+    const baseRecordService = {
+      listRecords: vi.fn(async () => ({ items: [{ recordId: 'rec1', fields: {} }], hasMore: false })),
+    } as unknown as BaseRecordService;
+
+    const appGetCode = await runCli(
+      ['node', 'plark', 'base', '+app-get', '--base-token', 'app1'],
+      { ...deps, baseAdapter, baseRecordService },
+    );
+    expect(appGetCode).toBe(ExitCode.OK);
+    expect(baseAdapter.getApp).toHaveBeenCalledWith('app1');
+
+    const recListCode = await runCli(
+      ['node', 'plark', 'base', '+record-list', '--base-token', 'app1', '--table-id', 'tbl1'],
+      { ...deps, baseAdapter, baseRecordService },
+    );
+    expect(recListCode).toBe(ExitCode.OK);
+    expect(baseRecordService.listRecords).toHaveBeenCalledWith({
+      baseToken: 'app1',
+      tableId: 'tbl1',
+      viewId: undefined,
+      limit: undefined,
+      pageToken: undefined,
+      all: false,
+    });
+
+    // Shared apiClient forwarding when adapters are lazily constructed
+    const apiRequest = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      data: { code: 0, data: { id: 'doxcn1', block_sequence: [], block_map: {} } },
+    }));
+    const apiClient = { request: apiRequest } as unknown as InternalApiClient;
+    const sharedFetchCode = await runCli(
+      ['node', 'plark', 'docs', '+fetch', '--doc', 'doxcn1', '--format', 'json'],
+      { ...deps, apiClient },
+    );
+    expect(sharedFetchCode).toBe(ExitCode.OK);
+    expect(apiRequest).toHaveBeenCalled();
+
+    // exitOverride covers base and docs subcommands (--help -> 0, unknown option -> 2)
+    expect(await runCli(['node', 'plark', 'base', '--help'], deps)).toBe(ExitCode.OK);
+    expect(await runCli(['node', 'plark', 'docs', '--help'], deps)).toBe(ExitCode.OK);
+    expect(await runCli(['node', 'plark', 'base', '+app-get', '--bogus'], deps)).toBe(ExitCode.USAGE);
+    expect(await runCli(['node', 'plark', 'docs', '+meta', '--bogus'], deps)).toBe(ExitCode.USAGE);
+    expect(JSON.parse(stderrWrites.at(-1)!).error.code).toBe('USAGE_ERROR');
   });
 });

@@ -238,7 +238,11 @@ function parseRawRecordsPage(data: RawRecordsPayload | undefined): {
     const parsed = decodeBitableBlob<unknown>(data.records);
     if (isPlainObject(parsed)) {
       decoded = parsed as RawRecordsPayload;
-    } else if (Array.isArray(parsed)) {
+    } else if (
+      Array.isArray(parsed) &&
+      !isPlainObject(data.recordMap) &&
+      !parsed.every((el) => typeof el === 'string')
+    ) {
       decoded = { items: parsed as Array<Record<string, unknown>> };
     }
   }
@@ -429,7 +433,11 @@ function partitionChunkResponse(
 
   if (rawFailures && rawFailures.length > 0) {
     const failedByLocalIdx = new Map<number, PerItemChangesetError>();
-    for (const errItem of rawFailures) {
+    const unmappedFailures: PerItemChangesetError[] = [];
+
+    for (const rawErr of rawFailures) {
+      const errItem: PerItemChangesetError =
+        typeof rawErr === 'string' ? { error: rawErr } : rawErr ?? {};
       if (typeof errItem.index === 'number' && errItem.index >= 0 && errItem.index < chunkMeta.length) {
         failedByLocalIdx.set(errItem.index, errItem);
         continue;
@@ -439,33 +447,59 @@ function partitionChunkResponse(
         const matchedIdx = chunkMeta.findIndex((m) => m.recordId === targetId);
         if (matchedIdx !== -1) {
           failedByLocalIdx.set(matchedIdx, errItem);
+          continue;
         }
       }
+      unmappedFailures.push(errItem);
     }
 
-    if (failedByLocalIdx.size > 0) {
+    if (unmappedFailures.length > 0) {
+      const fallbackError =
+        unmappedFailures
+          .map((e) => e.error ?? e.message ?? e.msg)
+          .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          .join('; ') || 'Batch changeset failed with unindexed error.';
+      const fallbackCode =
+        unmappedFailures.find((e) => e.code !== undefined)?.code ?? resData?.code;
+
       for (let i = 0; i < chunkMeta.length; i += 1) {
         const meta = chunkMeta[i]!;
-        const errItem = failedByLocalIdx.get(i);
-        if (errItem) {
-          failed.push({
-            index: meta.index,
-            ...(meta.recordId !== undefined ? { recordId: meta.recordId } : {}),
-            ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
-            error: errItem.error ?? errItem.message ?? errItem.msg ?? 'Item failed in batch changeset.',
-            ...(errItem.code !== undefined ? { code: errItem.code } : {}),
-          });
-        } else {
-          const resolvedId = extractRecordIdFromChunkResponse(data, i, chunkMeta.length, meta.recordId);
-          succeeded.push({
-            index: meta.index,
-            ...(resolvedId !== undefined ? { recordId: resolvedId } : {}),
-            ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
-          });
-        }
+        const mapped = failedByLocalIdx.get(i);
+        const itemCode = mapped?.code ?? fallbackCode;
+        failed.push({
+          index: meta.index,
+          ...(meta.recordId !== undefined ? { recordId: meta.recordId } : {}),
+          ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
+          error: mapped
+            ? (mapped.error ?? mapped.message ?? mapped.msg ?? 'Item failed in batch changeset.')
+            : fallbackError,
+          ...(itemCode !== undefined ? { code: itemCode } : {}),
+        });
       }
       return { succeeded, failed };
     }
+
+    for (let i = 0; i < chunkMeta.length; i += 1) {
+      const meta = chunkMeta[i]!;
+      const errItem = failedByLocalIdx.get(i);
+      if (errItem) {
+        failed.push({
+          index: meta.index,
+          ...(meta.recordId !== undefined ? { recordId: meta.recordId } : {}),
+          ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
+          error: errItem.error ?? errItem.message ?? errItem.msg ?? 'Item failed in batch changeset.',
+          ...(errItem.code !== undefined ? { code: errItem.code } : {}),
+        });
+      } else {
+        const resolvedId = extractRecordIdFromChunkResponse(data, i, chunkMeta.length, meta.recordId);
+        succeeded.push({
+          index: meta.index,
+          ...(resolvedId !== undefined ? { recordId: resolvedId } : {}),
+          ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
+        });
+      }
+    }
+    return { succeeded, failed };
   }
 
   // Case 3: Whole-chunk failure when API returns non-zero code without per-item details.

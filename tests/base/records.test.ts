@@ -929,4 +929,124 @@ describe('BaseRecordService and CLI base record/attachment commands', () => {
       files: [{ fileToken: 'boxcnAtt1', name: 'doc.txt', path: outFile, bytes: 16 }],
     });
   });
+
+  it('fails the chunk and exits with code 1 when data.failed contains unindexed errors on batchCreate', async () => {
+    let chunkCall = 0;
+    const api = {
+      request: vi.fn(async (req: ApiRequest) => {
+        if (req.path.includes('/clientvars')) {
+          return { status: 200, headers: {}, data: makeClientVarsResponse() };
+        }
+        if (req.path === BaseEndpoints.changeset('bascnTest123')) {
+          chunkCall += 1;
+          if (chunkCall === 2) {
+            return {
+              status: 200,
+              headers: {},
+              data: {
+                code: 0,
+                data: {
+                  failed: [{ error: 'Quota exceeded', code: 4290 }],
+                },
+              },
+            };
+          }
+          const ops = (req.body as { operations: unknown[] }).operations;
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              code: 0,
+              data: {
+                records: ops.map((_, idx) => ({ recordId: `rec_ok_${chunkCall}_${idx}` })),
+              },
+            },
+          };
+        }
+        return { status: 200, headers: {}, data: { code: 0, data: {} } };
+      }),
+    } as unknown as InternalApiClient;
+
+    const schemaCache = new BaseSchemaCache(api);
+    const service = new BaseRecordService(api, schemaCache, new MediaService(api));
+    const input = Array.from({ length: 150 }, (_, i) => ({
+      Title: `Row ${i}`,
+      Score: i,
+    }));
+
+    const res = await service.batchCreate('bascnTest123', 'tblMain', input);
+    expect(res.partialFailure).toBe(true);
+    expect(res.succeeded).toHaveLength(100);
+    expect(res.failed).toHaveLength(50);
+    expect(res.failed[0]).toMatchObject({
+      index: 100,
+      error: 'Quota exceeded',
+      code: 4290,
+    });
+
+    chunkCall = 0;
+    const { program } = createDeps(api);
+    await expect(
+      program.parseAsync([
+        'node',
+        'plark',
+        'base',
+        '+record-batch-create',
+        '--base-token',
+        'bascnTest123',
+        '--table-id',
+        'tblMain',
+        '--data',
+        JSON.stringify(input),
+      ]),
+    ).rejects.toMatchObject({
+      code: 'BATCH_PARTIAL_FAILURE',
+      exitCode: ExitCode.ERROR,
+    });
+
+    const emitted = JSON.parse(stdoutWrites.at(-1)!);
+    expect(emitted.partialFailure).toBe(true);
+    expect(emitted.succeeded).toHaveLength(100);
+    expect(emitted.failed).toHaveLength(50);
+  });
+
+  it('preserves recordMap and string-ID ordering when data.records is an ordered string array', async () => {
+    const api = {
+      request: vi.fn(async (req: ApiRequest) => {
+        if (req.path.includes('/clientvars')) {
+          return { status: 200, headers: {}, data: makeClientVarsResponse() };
+        }
+        if (req.path.endsWith('/records')) {
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              code: 0,
+              data: {
+                recordMap: {
+                  rec_1: { id: 'rec_1', fields: { fldTitle: 'First', fldScore: 1 } },
+                  rec_2: { id: 'rec_2', fields: { fldTitle: 'Second', fldScore: 2 } },
+                },
+                records: ['rec_2', 'rec_1'],
+                hasMore: false,
+              },
+            },
+          };
+        }
+        return { status: 200, headers: {}, data: { code: 0, data: {} } };
+      }),
+    } as unknown as InternalApiClient;
+
+    const schemaCache = new BaseSchemaCache(api);
+    const service = new BaseRecordService(api, schemaCache, new MediaService(api));
+    const result = await service.listRecords({
+      baseToken: 'bascnTest123',
+      tableId: 'tblMain',
+    });
+
+    expect(result.items).toEqual([
+      { recordId: 'rec_2', fields: { Title: 'Second', Score: 2 } },
+      { recordId: 'rec_1', fields: { Title: 'First', Score: 1 } },
+    ]);
+  });
 });

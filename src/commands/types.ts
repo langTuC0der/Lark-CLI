@@ -5,10 +5,12 @@ import type { BaseSchemaCache } from '../base/schema-cache.js';
 import type { ConfigStore } from '../core/config.js';
 import { UsageError } from '../core/errors.js';
 import type { OutputFormat } from '../core/output.js';
+import type { DocsAdapter } from '../docs/adapter.js';
 import type { AuthManager } from '../session/auth.js';
 import type { DaemonManager } from '../session/daemon.js';
 import type { MediaService } from '../shared/media-service.js';
 import type { InternalApiClient } from '../transport/internal-api.js';
+import type { UiFallbackRunner } from '../transport/ui-fallback.js';
 
 /** Shared dependency container injected into CLI command registrars. */
 export interface AppDeps {
@@ -20,6 +22,8 @@ export interface AppDeps {
   baseAdapter?: BaseAdapter;
   mediaService?: MediaService;
   baseRecordService?: BaseRecordService;
+  uiFallback?: UiFallbackRunner;
+  docsAdapter?: DocsAdapter;
   getFormat?: (cmd: Command) => OutputFormat;
 }
 

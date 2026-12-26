@@ -161,4 +161,126 @@ describe('redactProbeEntry', () => {
     expect(parsedReqBody.baseToken).toBe('bascnSafe');
     expect(parsedReqBody.table_id).toBe('tbl1');
   });
+
+  it('redacts multipart/form-data parts and inline secrets in malformed, truncated, or XSSI-prefixed strings', () => {
+    const multipartPayload = [
+      '------WebKitFormBoundary7MA4YWxkTrZu0gW',
+      'Content-Disposition: form-data; name="_csrf_token"',
+      '',
+      'csrf-multipart-secret',
+      '------WebKitFormBoundary7MA4YWxkTrZu0gW',
+      'Content-Disposition: form-data; name="session_token"',
+      '',
+      'sess-multipart-secret',
+      '------WebKitFormBoundary7MA4YWxkTrZu0gW',
+      'Content-Disposition: form-data; name="table_id"',
+      '',
+      'tblSafe999',
+      '------WebKitFormBoundary7MA4YWxkTrZu0gW',
+      'Content-Disposition: form-data; name="payload"',
+      'Content-Type: application/json',
+      '',
+      '{"access_token":"nested-multipart-secret","record_id":"recSafe1"}',
+      '------WebKitFormBoundary7MA4YWxkTrZu0gW--',
+    ].join('\r\n');
+
+    const truncatedJson =
+      '{"table_id":"tblKeep","session_token":"trunc-sess-secret","base_token":"bascnKeep","refresh_token":"trunc-ref';
+
+    const xssiPrefixedJson =
+      ')]}\',\n{"table_id":"tblXssi","lark_session":"xssi-sess-secret","doc_token":"doxcnSafe"}';
+
+    const rawTextWithHeaders = [
+      'Cookie: session=raw-cookie; _csrf_token=raw-csrf',
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig',
+      'X-CSRF-Token: header-line-csrf',
+      'note=Bearer raw-bearer-token-value',
+      'session_token=inline-kv-secret&table_id=tblInlineSafe',
+    ].join('\n');
+
+    const redacted = redactProbeEntry({
+      timestamp: '2026-12-26T00:00:00.000Z',
+      method: 'POST',
+      url: 'https://acme.larksuite.com/suite/api/upload',
+      status: 200,
+      requestHeaders: { 'content-type': 'multipart/form-data' },
+      requestBody: multipartPayload,
+      responseBody: {
+        truncatedJson,
+        xssiPrefixedJson,
+        rawTextWithHeaders,
+      },
+    });
+
+    const reqText = redacted.requestBody as string;
+    expect(reqText).not.toContain('csrf-multipart-secret');
+    expect(reqText).not.toContain('sess-multipart-secret');
+    expect(reqText).not.toContain('nested-multipart-secret');
+    expect(reqText).toContain('tblSafe999');
+    expect(reqText).toContain('recSafe1');
+    expect(reqText).toContain(REDACTED_VALUE);
+
+    const resObj = redacted.responseBody as Record<string, string>;
+    expect(resObj.truncatedJson).not.toContain('trunc-sess-secret');
+    expect(resObj.truncatedJson).toContain(`"session_token":"${REDACTED_VALUE}"`);
+    expect(resObj.truncatedJson).toContain('"table_id":"tblKeep"');
+    expect(resObj.truncatedJson).toContain('"base_token":"bascnKeep"');
+
+    expect(resObj.xssiPrefixedJson).not.toContain('xssi-sess-secret');
+    expect(resObj.xssiPrefixedJson).toContain(`"lark_session":"${REDACTED_VALUE}"`);
+    expect(resObj.xssiPrefixedJson).toContain('"table_id":"tblXssi"');
+    expect(resObj.xssiPrefixedJson).toContain('"doc_token":"doxcnSafe"');
+
+    expect(resObj.rawTextWithHeaders).not.toContain('raw-cookie');
+    expect(resObj.rawTextWithHeaders).not.toContain('raw-csrf');
+    expect(resObj.rawTextWithHeaders).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(resObj.rawTextWithHeaders).not.toContain('header-line-csrf');
+    expect(resObj.rawTextWithHeaders).not.toContain('raw-bearer-token-value');
+    expect(resObj.rawTextWithHeaders).not.toContain('inline-kv-secret');
+    expect(resObj.rawTextWithHeaders).toContain('table_id=tblInlineSafe');
+  });
+
+  it('redacts *_session keys, URL credentials, and sensitive URL hash parameters', () => {
+    const redacted = redactProbeEntry({
+      timestamp: '2026-12-26T00:00:00.000Z',
+      method: 'GET',
+      url: 'https://alice:hunter2@acme.larksuite.com/suite/api/auth#/callback?access_token=hash-secret&lark_session=hash-sess&table_id=tblHashSafe',
+      status: 200,
+      requestHeaders: {},
+      responseBody: {
+        lark_session: 'ls-1',
+        feishu_session: 'fs-2',
+        user_session: 'us-3',
+        passport_session: 'ps-4',
+        page_token: 'pg-keep',
+      },
+    });
+
+    const parsed = new URL(redacted.url);
+    expect(redacted.url).not.toContain('alice');
+    expect(redacted.url).not.toContain('hunter2');
+    expect(decodeURIComponent(parsed.username)).toBe(REDACTED_VALUE);
+    expect(decodeURIComponent(parsed.password)).toBe(REDACTED_VALUE);
+    expect(parsed.hash).not.toContain('hash-secret');
+    expect(parsed.hash).not.toContain('hash-sess');
+    expect(parsed.hash).toContain('table_id=tblHashSafe');
+
+    const bareHash = redactProbeEntry({
+      timestamp: '2026-12-26T00:00:00.000Z',
+      method: 'GET',
+      url: 'https://acme.larksuite.com/suite/api/cb#access_token=frag-tok&state=ok',
+      status: 200,
+      requestHeaders: {},
+    });
+    expect(bareHash.url).not.toContain('frag-tok');
+    expect(bareHash.url).toContain('state=ok');
+
+    expect(redacted.responseBody).toEqual({
+      lark_session: REDACTED_VALUE,
+      feishu_session: REDACTED_VALUE,
+      user_session: REDACTED_VALUE,
+      passport_session: REDACTED_VALUE,
+      page_token: 'pg-keep',
+    });
+  });
 });

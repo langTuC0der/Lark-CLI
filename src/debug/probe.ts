@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { chromium, type Page, type Response } from 'playwright';
+import { chromium, type BrowserContext, type Page, type Response } from 'playwright';
 import type { ConfigStore } from '../core/config.js';
 import { UsageError } from '../core/errors.js';
 import { DaemonManager } from '../session/daemon.js';
@@ -108,22 +108,38 @@ function validateHttpUrl(rawUrl: string): string {
   return rawUrl;
 }
 
-async function runPlaywrightProbe(opts: { profileDir: string; url: string }): Promise<ProbeEntry[]> {
-  const context = await chromium.launchPersistentContext(opts.profileDir, {
-    headless: false,
-  });
+/** Injectable Playwright context launcher for testing `runPlaywrightProbe`. */
+export type ProbeContextLauncher = (profileDir: string) => Promise<BrowserContext>;
+
+export async function runPlaywrightProbe(opts: {
+  profileDir: string;
+  url: string;
+  launchContext?: ProbeContextLauncher;
+}): Promise<ProbeEntry[]> {
+  const launch =
+    opts.launchContext ??
+    ((profileDir: string) =>
+      chromium.launchPersistentContext(profileDir, {
+        headless: false,
+      }));
+  const context = await launch(opts.profileDir);
 
   const entries: ProbeEntry[] = [];
   const pendingCaptures = new Set<Promise<void>>();
   const attachedPages = new WeakSet<Page>();
 
   let contextClosed = false;
+  let done = false;
   let resolveDone!: () => void;
   const donePromise = new Promise<void>((resolve) => {
     resolveDone = resolve;
   });
 
   const markDone = (): void => {
+    if (done) {
+      return;
+    }
+    done = true;
     resolveDone();
   };
 
@@ -215,13 +231,22 @@ async function runPlaywrightProbe(opts: { profileDir: string; url: string }): Pr
     const initialPage = context.pages()[0] ?? (await context.newPage());
     attachToPage(initialPage);
 
-    await initialPage.goto(opts.url, { waitUntil: 'domcontentloaded' }).catch((err: unknown) => {
-      if (!contextClosed) {
-        throw err;
-      }
-    });
+    const gotoPromise = initialPage.goto(opts.url, { waitUntil: 'domcontentloaded' });
+    // Prevent an unhandled rejection if donePromise wins the race and context.close() aborts goto later.
+    gotoPromise.catch(() => {});
 
-    await donePromise;
+    await Promise.race([
+      donePromise,
+      gotoPromise.catch((err: unknown) => {
+        if (!done && !contextClosed && !initialPage.isClosed() && context.pages().length > 0) {
+          throw err;
+        }
+      }),
+    ]);
+
+    if (!done) {
+      await donePromise;
+    }
   } finally {
     process.removeListener('SIGINT', onSigInt);
     await Promise.allSettled([...pendingCaptures]);

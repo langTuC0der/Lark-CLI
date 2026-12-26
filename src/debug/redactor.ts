@@ -101,8 +101,8 @@ export function isSensitiveKey(rawKey: string): boolean {
     k.endsWith('oauth_token') ||
     k.endsWith('session_id') ||
     k.endsWith('session_key') ||
-    (k.startsWith('x_') && k.endsWith('_token')) ||
-    (k.startsWith('x_') && k.endsWith('_session'))
+    k.endsWith('_session') ||
+    (k.startsWith('x_') && k.endsWith('_token'))
   );
 }
 
@@ -122,20 +122,136 @@ function redactHeaders(headers: Record<string, string>): Record<string, string> 
   return out;
 }
 
+function redactSearchParams(params: URLSearchParams): boolean {
+  let mutated = false;
+  for (const key of Array.from(params.keys())) {
+    if (isSensitiveKey(key)) {
+      params.set(key, REDACTED_VALUE);
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
+function redactUrlHash(rawHash: string): string | null {
+  if (!rawHash || rawHash === '#') {
+    return null;
+  }
+  const body = rawHash.slice(1);
+  const queryIdx = body.indexOf('?');
+  if (queryIdx !== -1) {
+    const prefix = body.slice(0, queryIdx + 1);
+    const params = new URLSearchParams(body.slice(queryIdx + 1));
+    if (redactSearchParams(params)) {
+      return `#${prefix}${params.toString()}`;
+    }
+    return null;
+  }
+  if (body.includes('=')) {
+    const params = new URLSearchParams(body);
+    if (redactSearchParams(params)) {
+      return `#${params.toString()}`;
+    }
+  }
+  return null;
+}
+
 function redactUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     let mutated = false;
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (isSensitiveKey(key)) {
-        parsed.searchParams.set(key, REDACTED_VALUE);
-        mutated = true;
-      }
+    if (parsed.username) {
+      parsed.username = REDACTED_VALUE;
+      mutated = true;
+    }
+    if (parsed.password) {
+      parsed.password = REDACTED_VALUE;
+      mutated = true;
+    }
+    if (redactSearchParams(parsed.searchParams)) {
+      mutated = true;
+    }
+    const redactedHash = redactUrlHash(parsed.hash);
+    if (redactedHash !== null) {
+      parsed.hash = redactedHash;
+      mutated = true;
     }
     return mutated ? parsed.toString() : rawUrl;
   } catch {
     return rawUrl;
   }
+}
+
+function redactInlineStringSecrets(text: string): string {
+  // 1. Redact sensitive multipart/form-data part bodies.
+  let out = text.replace(
+    /(Content-Disposition:\s*form-data\b[^\r\n]*?\bname=["']?([^"';\r\n]+)["']?[^\r\n]*(?:\r?\n(?!\r?\n)[^\r\n]*)*\r?\n\r?\n)([\s\S]*?)(?=\r?\n--[^\r\n]+|$)/gi,
+    (fullMatch, headerBlock: string, fieldName: string, partBody: string) => {
+      if (isSensitiveKey(fieldName)) {
+        return `${headerBlock}${REDACTED_VALUE}`;
+      }
+      const trimmedPart = partBody.trim();
+      if (
+        (trimmedPart.startsWith('{') && trimmedPart.endsWith('}')) ||
+        (trimmedPart.startsWith('[') && trimmedPart.endsWith(']'))
+      ) {
+        try {
+          const parsed = JSON.parse(trimmedPart) as unknown;
+          if (typeof parsed === 'object' && parsed !== null) {
+            return `${headerBlock}${JSON.stringify(redactValue(parsed))}`;
+          }
+        } catch {
+          // Fall through to inline redaction below.
+        }
+      }
+      return fullMatch;
+    },
+  );
+
+  // 2. Redact inline HTTP header lines such as Cookie:, Authorization:, X-CSRF-Token:, etc.
+  out = out.replace(
+    /(^|[\r\n])\s*(cookie2?|set-cookie2?|authorization|proxy-authorization|x-csrf-?token|x-xsrf-?token|x-session(?:-[a-z0-9-]+)?|x-[a-z0-9-]*token)\s*:\s*([^\r\n]+)/gi,
+    (_m, linePrefix: string, headerName: string) => `${linePrefix}${headerName}: ${REDACTED_VALUE}`,
+  );
+
+  // 3. Redact Bearer / Basic authorization tokens anywhere in raw text.
+  out = out.replace(
+    /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
+    (_m, scheme: string) => `${scheme} ${REDACTED_VALUE}`,
+  );
+
+  // 4. Redact JSON-like `"key": "value"` pairs (covers truncated/malformed/XSSI-prefixed JSON).
+  out = out.replace(
+    /"([A-Za-z0-9_.-]+)"(\s*:\s*)"((?:\\.|[^"\\])*)"/g,
+    (fullMatch, key: string, sep: string, val: string) => {
+      if (!isSensitiveKey(key) || val === REDACTED_VALUE) {
+        return fullMatch;
+      }
+      return `"${key}"${sep}"${REDACTED_VALUE}"`;
+    },
+  );
+
+  // 5. Redact `key="value"` and `key=value` pairs for sensitive keys.
+  out = out.replace(
+    /\b([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"/g,
+    (fullMatch, key: string, val: string) => {
+      if (!isSensitiveKey(key) || val === REDACTED_VALUE) {
+        return fullMatch;
+      }
+      return `${key}="${REDACTED_VALUE}"`;
+    },
+  );
+  out = out.replace(
+    /\b([A-Za-z0-9_.-]+)=([^&\s;\r\n"']+)/g,
+    (fullMatch, key: string, val: string) => {
+      if (!isSensitiveKey(key) || val === REDACTED_VALUE) {
+        return fullMatch;
+      }
+      return `${key}=${REDACTED_VALUE}`;
+    },
+  );
+
+  return out;
 }
 
 function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
@@ -144,20 +260,24 @@ function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
+    const jsonCandidate = trimmed.startsWith(")]}',")
+      ? trimmed.slice(5).trimStart()
+      : trimmed;
     if (
-      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+      (jsonCandidate.startsWith('{') && jsonCandidate.endsWith('}')) ||
+      (jsonCandidate.startsWith('[') && jsonCandidate.endsWith(']'))
     ) {
       try {
-        const parsed = JSON.parse(trimmed) as unknown;
+        const parsed = JSON.parse(jsonCandidate) as unknown;
         if (typeof parsed === 'object' && parsed !== null) {
-          return JSON.stringify(redactValue(parsed, seen));
+          const serialized = JSON.stringify(redactValue(parsed, seen));
+          return trimmed.startsWith(")]}',") ? `)]}',\n${serialized}` : serialized;
         }
       } catch {
-        return value;
+        // Fall through to raw string redaction for malformed/truncated JSON.
       }
     }
-    return value;
+    return redactInlineStringSecrets(value);
   }
   if (typeof value !== 'object') {
     return value;

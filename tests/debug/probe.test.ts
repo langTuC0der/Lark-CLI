@@ -1,14 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { Command } from 'commander';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { BrowserContext } from 'playwright';
 import { ConfigStore } from '../../src/core/config.js';
 import { UsageError } from '../../src/core/errors.js';
 import { DaemonManager, type BrowserLauncher } from '../../src/session/daemon.js';
 import { AuthManager } from '../../src/session/auth.js';
 import {
   runDebugProbe,
+  runPlaywrightProbe,
   shouldCaptureNetworkEvent,
   type ProbeRunner,
 } from '../../src/debug/probe.js';
@@ -234,6 +237,123 @@ describe('debug probe', () => {
     expect(JSON.parse(stdoutChunks.join(''))).toEqual({
       count: 0,
       outPath,
+    });
+  });
+
+  it('runPlaywrightProbe exits promptly on SIGINT during slow goto and flushes captured entries', async () => {
+    const pageEmitter = new EventEmitter();
+    const contextEmitter = new EventEmitter();
+    let pageClosed = false;
+    let rejectGoto!: (err: Error) => void;
+
+    const fakePage = Object.assign(pageEmitter, {
+      isClosed: () => pageClosed,
+      goto: vi.fn(
+        () =>
+          new Promise((_, reject) => {
+            rejectGoto = reject;
+          }),
+      ),
+    });
+
+    const fakeContext = Object.assign(contextEmitter, {
+      pages: () => (pageClosed ? [] : [fakePage]),
+      newPage: vi.fn(async () => fakePage),
+      close: vi.fn(async () => {
+        pageClosed = true;
+        rejectGoto?.(new Error('Target page, context or browser has been closed'));
+        contextEmitter.emit('close');
+      }),
+    }) as unknown as BrowserContext;
+
+    const probePromise = runPlaywrightProbe({
+      profileDir: configStore.getPaths().profileDir,
+      url: 'https://acme.larksuite.com',
+      launchContext: async () => fakeContext,
+    });
+
+    // Wait a tick for page.goto and listeners to attach, then emit a captured response and SIGINT.
+    await new Promise((r) => setTimeout(r, 10));
+    pageEmitter.emit('response', {
+      url: () => 'https://acme.larksuite.com/space/api/v1/tables',
+      status: () => 200,
+      allHeaders: async () => ({ 'content-type': 'application/json' }),
+      headers: () => ({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ table_id: 'tbl1', session_token: 'secret-during-goto' }),
+      request: () => ({
+        method: () => 'GET',
+        allHeaders: async () => ({ cookie: 'session=abc' }),
+        headers: () => ({ cookie: 'session=abc' }),
+        postData: () => null,
+      }),
+    });
+
+    process.emit('SIGINT', 'SIGINT');
+
+    const entries = await probePromise;
+    expect(entries).toHaveLength(1);
+    expect(entries[0].requestHeaders).toEqual({ cookie: REDACTED_VALUE });
+    expect(entries[0].responseBody).toEqual({
+      table_id: 'tbl1',
+      session_token: REDACTED_VALUE,
+    });
+  });
+
+  it('runPlaywrightProbe flushes captured entries when last tab closes during goto before context.close fires', async () => {
+    const pageEmitter = new EventEmitter();
+    const contextEmitter = new EventEmitter();
+    let pageClosed = false;
+    let rejectGoto!: (err: Error) => void;
+
+    const fakePage = Object.assign(pageEmitter, {
+      isClosed: () => pageClosed,
+      goto: vi.fn(
+        () =>
+          new Promise((_, reject) => {
+            rejectGoto = reject;
+          }),
+      ),
+    });
+
+    const fakeContext = Object.assign(contextEmitter, {
+      pages: () => (pageClosed ? [] : [fakePage]),
+      newPage: vi.fn(async () => fakePage),
+      close: vi.fn(async () => {
+        contextEmitter.emit('close');
+      }),
+    }) as unknown as BrowserContext;
+
+    const probePromise = runPlaywrightProbe({
+      profileDir: configStore.getPaths().profileDir,
+      url: 'https://acme.larksuite.com',
+      launchContext: async () => fakeContext,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    pageEmitter.emit('response', {
+      url: () => 'https://acme.larksuite.com/suite/api/v1/doc',
+      status: () => 200,
+      allHeaders: async () => ({ 'content-type': 'application/json' }),
+      headers: () => ({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ doc_token: 'doxcn1', _csrf_token: 'csrf-early-close' }),
+      request: () => ({
+        method: () => 'GET',
+        allHeaders: async () => ({}),
+        headers: () => ({}),
+        postData: () => null,
+      }),
+    });
+
+    // Simulate last tab closing and aborting goto BEFORE context.on('close') fires.
+    pageClosed = true;
+    rejectGoto(new Error('Target page, context or browser has been closed'));
+    pageEmitter.emit('close');
+
+    const entries = await probePromise;
+    expect(entries).toHaveLength(1);
+    expect(entries[0].responseBody).toEqual({
+      doc_token: 'doxcn1',
+      _csrf_token: REDACTED_VALUE,
     });
   });
 });
